@@ -2,97 +2,58 @@ package settingo
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 )
 
-// ITEM_DELIMITER is the delimiter used to separate key-value map items in a string representation.
-//
-// When parsing a string into a map using `ParseLineToMap`, this delimiter is used
-// to split the string into individual key-value pairs.  For example, in the string
-// "key1:value1,value2;key2:value3", the ITEM_DELIMITER is ";", separating "key1:value1,value2"
-// and "key2:value3" as individual map items.
+// ITEM_DELIMITER is the default entry separator (`";"`) between map entries in
+// serialized `map[string]string` and `map[string][]string` strings.
 const ITEM_DELIMITER = ";"
 
-// VAL_SEP is the separator used to delimit multiple values associated with a key in a string representation of a map.
-//
-// In `ParseLineToMap` and `ParseMapToLine`, this separator is used to split a string of values
-// into a slice of strings. For example, in "key:value1,value2", VAL_SEP is ",", separating "value1" and "value2".
+// VAL_SEP is the default element separator (`","`) between slice values within a
+// serialized `map[string][]string` entry.
 const VAL_SEP = ","
 
-// KEY_SEP is the separator used to separate keys from their values in a string representation of a map.
-//
-// In `ParseLineToMap` and `ParseMapToLine`, this separator is used to split a key-value pair string
-// into the key and the value string. For example, in "key:value1,value2", KEY_SEP is ":", separating "key" from "value1,value2".
+// KEY_SEP is the default key-value separator (`":"`) between a key and its value(s)
+// in serialized `map[string]string` and `map[string][]string` strings.
 const KEY_SEP = ":"
 
-// parseKeyValue parses a single key-value string item into its key and values components.
-//
-// It expects the input string `s` to be in the format "key:value1,value2,...".
-// The key and values are separated by KEY_SEP (":"). Multiple values are delimited by VAL_SEP (",").
-//
-// Args:
-//
-//	s: The string to parse, expected to be in "key:value1,value2,..." format.
-//
-// Returns:
-//   - key:    The parsed key as a string. Returns an empty string if parsing fails.
-//   - values: A slice of strings representing the parsed values. Returns nil if parsing fails.
-//   - bool:   A boolean value indicating if an error occurred during parsing.
-//     Returns true if the input string does not conform to the expected "key:value" format
-//     (i.e., does not contain exactly one KEY_SEP), false otherwise.
-//
-// Example:
-//
-//	key, values, err := parseKeyValue("mykey:val1,val2")
-//	// key will be "mykey"
-//	// values will be []string{"val1", "val2"}
-//	// err will be false
-//
-//	key, values, err = parseKeyValue("invalid-format")
-//	// key will be ""
-//	// values will be nil
-//	// err will be true
-func parseKeyValue(s string) (string, []string, bool) {
-	items := strings.Split(s, KEY_SEP)
+// parseKeyValueWithSeps parses a single key-value string item using custom separators.
+func parseKeyValueWithSeps(s, keySep, valSep string) (string, []string, bool) {
+	items := strings.Split(s, keySep)
 	if len(items) != 2 {
 		return "", nil, true
 	}
-	values := strings.Split(items[1], VAL_SEP)
+	values := strings.Split(items[1], valSep)
 	return items[0], values, false
 }
 
-// ParseLineToMap parses a line string into a map[string][]string.
-//
-// It expects the input string `s` to be a series of key-value pairs separated by ITEM_DELIMITER (";").
-// Each key-value pair is expected to be in the format "key:value1,value2,...", as parsed by `parseKeyValue`.
-//
-// If an item in the string cannot be parsed into a key-value pair (i.e., `parseKeyValue` returns an error),
-// a message is printed to the console indicating the discarded item, and parsing continues with the next item.
-//
-// Args:
-//
-//	s: The line string to parse into a map.
-//
-// Returns:
-//
-//	A map[string][]string representing the parsed key-value pairs.
-//	Keys are strings, and values are slices of strings.
-//
-// Example:
-//
-//	line := "key1:val1,val2;key2:val3;invalid-item"
-//	parsedMap := ParseLineToMap(line)
-//	// parsedMap will be:
-//	// map[string][]string{
-//	//    "key1": {"val1", "val2"},
-//	//    "key2": {"val3"},
-//	// }
-//	// "Settingo: Unable to parse line, discarded: invalid-item" will be printed to console.
-func ParseLineToMap(s string) map[string][]string {
+// parseKeyValue parses a single key-value string item using default separators.
+func parseKeyValue(s string) (string, []string, bool) {
+	return parseKeyValueWithSeps(s, KEY_SEP, VAL_SEP)
+}
+
+// ParseLineToMapWithSeps parses s into a `map[string][]string` using itemSep between
+// entries, keySep between a key and its value list, and valSep between slice elements.
+// Empty separator arguments fall back to [ITEM_DELIMITER], [KEY_SEP], and [VAL_SEP].
+// Malformed entries that do not split into a single key-value pair are discarded.
+func ParseLineToMapWithSeps(s, itemSep, keySep, valSep string) map[string][]string {
+	if itemSep == "" {
+		itemSep = ITEM_DELIMITER
+	}
+	if keySep == "" {
+		keySep = KEY_SEP
+	}
+	if valSep == "" {
+		valSep = VAL_SEP
+	}
 	parsed := make(map[string][]string)
-	items := strings.Split(s, ITEM_DELIMITER)
+	if s == "" {
+		return parsed
+	}
+	items := strings.Split(s, itemSep)
 	for _, item := range items {
-		key, values, err := parseKeyValue(item)
+		key, values, err := parseKeyValueWithSeps(item, keySep, valSep)
 		if err {
 			fmt.Println("Settingo: Unable to parse line, discarded:", item)
 			continue
@@ -102,60 +63,112 @@ func ParseLineToMap(s string) map[string][]string {
 	return parsed
 }
 
-// ParseMapToLine converts a map[string][]string into a line string representation.
-//
-// It iterates through the input map `m` and formats each key-value pair into a string
-// "key:value1,value2,...", where values are joined by VAL_SEP (",").
-// These key-value strings are then joined together using ITEM_DELIMITER (";") to form the final line string.
-//
-// Args:
-//
-//	m: The map[string][]string to convert to a line string.
-//
-// Returns:
-//
-//	A string representation of the map, in the format "key1:value1,value2;key2:value3;...".
-//	Returns an empty string if the input map is empty.
-//
-// Example:
-//
-//	inputMap := map[string][]string{
-//		"key1": {"val1", "val2"},
-//		"key2": {"val3"},
-//	}
-//	line := ParseMapToLine(inputMap)
-//	// line will be "key1:val1,val2;key2:val3" (order of keys might vary)
-func ParseMapToLine(m map[string][]string) string {
-	items := []string{}
-	for k, v := range m {
-		items = append(items, fmt.Sprintf("%s%s%s", k, KEY_SEP, strings.Join(v, VAL_SEP)))
+// ParseLineToMap parses s into a `map[string][]string` using the default delimiters
+// [ITEM_DELIMITER] (`";"`), [KEY_SEP] (`":"`), and [VAL_SEP] (`","`), such as
+// `"Accept:application/json,text/plain;Cache-Control:no-cache"`.
+func ParseLineToMap(s string) map[string][]string {
+	if s == "" {
+		fmt.Println("Settingo: Unable to parse line, discarded:", s)
+		return make(map[string][]string)
 	}
-	return strings.Join(items, ITEM_DELIMITER)
+	return ParseLineToMapWithSeps(s, ITEM_DELIMITER, KEY_SEP, VAL_SEP)
 }
 
-// FlattenMapStrSlice takes a map[string][]string and returns a flattened slice of unique string values.
-//
-// It iterates through all values in the input map `ss` (which are slices of strings),
-// and adds each individual string value to a set (using a map[string]bool for efficient uniqueness checking).
-// Finally, it converts the set of unique string values into a slice of strings.
-//
-// Args:
-//
-//	ss: The map[string][]string to flatten.
-//
-// Returns:
-//
-//	A slice of strings containing all unique values from all string slices in the input map.
-//	The order of items in the returned slice is not guaranteed to be consistent.
-//
-// Example:
-//
-//	inputMap := map[string][]string{
-//		"key1": {"val1", "val2", "val1"}, // "val1" is repeated
-//		"key2": {"val3", "val4"},
-//	}
-//	flattenedSlice := FlattenMapStrSlice(inputMap)
-//	// flattenedSlice might be []string{"val1", "val2", "val3", "val4"} (order not guaranteed)
+// ParseMapToLineWithSeps formats m into a deterministic key-sorted string using
+// itemSep, keySep, and valSep (falling back to [ITEM_DELIMITER], [KEY_SEP], and [VAL_SEP]
+// when empty).
+func ParseMapToLineWithSeps(m map[string][]string, itemSep, keySep, valSep string) string {
+	if itemSep == "" {
+		itemSep = ITEM_DELIMITER
+	}
+	if keySep == "" {
+		keySep = KEY_SEP
+	}
+	if valSep == "" {
+		valSep = VAL_SEP
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	items := make([]string, 0, len(keys))
+	for _, k := range keys {
+		items = append(items, fmt.Sprintf("%s%s%s", k, keySep, strings.Join(m[k], valSep)))
+	}
+	return strings.Join(items, itemSep)
+}
+
+// ParseMapToLine formats m into a deterministic key-sorted string using the default
+// delimiters [ITEM_DELIMITER] (`";"`), [KEY_SEP] (`":"`), and [VAL_SEP] (`","`).
+func ParseMapToLine(m map[string][]string) string {
+	return ParseMapToLineWithSeps(m, ITEM_DELIMITER, KEY_SEP, VAL_SEP)
+}
+
+// ParseLineToDictWithSeps parses s into a flat `map[string]string` using itemSep
+// between entries and keySep between each key and value (falling back to
+// [ITEM_DELIMITER] and [KEY_SEP] when empty). Malformed entries are discarded.
+func ParseLineToDictWithSeps(s, itemSep, keySep string) map[string]string {
+	if itemSep == "" {
+		itemSep = ITEM_DELIMITER
+	}
+	if keySep == "" {
+		keySep = KEY_SEP
+	}
+	parsed := make(map[string]string)
+	if s == "" {
+		return parsed
+	}
+	items := strings.Split(s, itemSep)
+	for _, item := range items {
+		parts := strings.Split(item, keySep)
+		if len(parts) != 2 {
+			fmt.Println("Settingo: Unable to parse line, discarded:", item)
+			continue
+		}
+		parsed[parts[0]] = parts[1]
+	}
+	return parsed
+}
+
+// ParseLineToDict parses s into a flat `map[string]string` using the default
+// delimiters [ITEM_DELIMITER] (`";"`) and [KEY_SEP] (`":"`), such as `"env:prod;tier:api"`.
+func ParseLineToDict(s string) map[string]string {
+	return ParseLineToDictWithSeps(s, ITEM_DELIMITER, KEY_SEP)
+}
+
+// ParseDictToLineWithSeps formats a flat `map[string]string` into a deterministic
+// key-sorted string using itemSep and keySep (falling back to [ITEM_DELIMITER] and
+// [KEY_SEP] when empty).
+func ParseDictToLineWithSeps(m map[string]string, itemSep, keySep string) string {
+	if itemSep == "" {
+		itemSep = ITEM_DELIMITER
+	}
+	if keySep == "" {
+		keySep = KEY_SEP
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	items := make([]string, 0, len(keys))
+	for _, k := range keys {
+		items = append(items, fmt.Sprintf("%s%s%s", k, keySep, m[k]))
+	}
+	return strings.Join(items, itemSep)
+}
+
+// ParseDictToLine formats a flat `map[string]string` into a deterministic key-sorted
+// string using the default delimiters [ITEM_DELIMITER] (`";"`) and [KEY_SEP] (`":"`).
+func ParseDictToLine(m map[string]string) string {
+	return ParseDictToLineWithSeps(m, ITEM_DELIMITER, KEY_SEP)
+}
+
+// FlattenMapStrSlice extracts all distinct string elements across every value slice
+// in ss and returns a deduplicated slice of unique strings.
 func FlattenMapStrSlice(ss map[string][]string) []string {
 	uniqItems := make(map[string]bool)
 	for _, values := range ss {
