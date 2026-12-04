@@ -101,6 +101,12 @@ func SetParsed(flagName, defaultVar, message string, parserFunc func(string) str
 	SETTINGS.SetParsed(flagName, defaultVar, message, parserFunc, opts...)
 }
 
+// SetParsedIntE registers an int setting on the global [SETTINGS] instance with a
+// custom transformation function, returning an error if defaultVar is not a valid base-10 integer.
+func SetParsedIntE(flagName, defaultVar, message string, parserFunc func(int) int, opts ...Option) error {
+	return SETTINGS.SetParsedIntE(flagName, defaultVar, message, parserFunc, opts...)
+}
+
 // SetParsedInt registers an int setting on the global [SETTINGS] instance whose defaultVar
 // string is converted via `strconv.Atoi` and whose parserFunc transforms values supplied
 // via environment variable or CLI flag.
@@ -108,11 +114,23 @@ func SetParsedInt(flagName, defaultVar, message string, parserFunc func(int) int
 	SETTINGS.SetParsedInt(flagName, defaultVar, message, parserFunc, opts...)
 }
 
+// SetParsedFloatE registers a float64 setting on the global [SETTINGS] instance with a
+// custom transformation function, returning an error if defaultVar is not a valid float64.
+func SetParsedFloatE(flagName, defaultVar, message string, parserFunc func(float64) float64, opts ...Option) error {
+	return SETTINGS.SetParsedFloatE(flagName, defaultVar, message, parserFunc, opts...)
+}
+
 // SetParsedFloat registers a float64 setting on the global [SETTINGS] instance whose
 // defaultVar string is converted via `strconv.ParseFloat` and whose parserFunc transforms
 // values supplied via environment variable or CLI flag.
 func SetParsedFloat(flagName, defaultVar, message string, parserFunc func(float64) float64, opts ...Option) {
 	SETTINGS.SetParsedFloat(flagName, defaultVar, message, parserFunc, opts...)
+}
+
+// SetParsedDurationE registers a [time.Duration] setting on the global [SETTINGS] instance
+// with a custom transformation function, returning an error if defaultVar is not a valid duration.
+func SetParsedDurationE(flagName, defaultVar, message string, parserFunc func(time.Duration) time.Duration, opts ...Option) error {
+	return SETTINGS.SetParsedDurationE(flagName, defaultVar, message, parserFunc, opts...)
 }
 
 // SetParsedDuration registers a [time.Duration] setting on the global [SETTINGS] instance
@@ -194,4 +212,10 @@ func ParseTo(to interface{}, opts ...ParseOption) {
 // resolved values back into `to`, returning any aggregated error without calling `os.Exit(1)`.
 func ParseToE(to interface{}, opts ...ParseOption) error {
 	return SETTINGS.ParseToE(to, opts...)
+}
+
+// LoadStructE inspects exported fields of `cfg` and registers them on the global [SETTINGS]
+// instance, returning an error on invalid input or unsupported exported field types.
+func LoadStructE(cfg interface{}) error {
+	return SETTINGS.LoadStructE(cfg)
 }
