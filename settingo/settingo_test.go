@@ -2,7 +2,6 @@ package settingo
 
 import (
 	"net/url"
-	"os"
 	"reflect"
 	"testing"
 )
@@ -19,34 +18,37 @@ type ExampleConfig struct {
 }
 
 func Test_struct_types_os_env(t *testing.T) {
+	Reset()
+	t.Cleanup(Reset)
+
 	expected := "other value"
-	os.Setenv("FOOBAR", expected)
+	t.Setenv("FOOBAR", expected)
 	defaultStr := "default value"
 
 	expectedInt := 44
-	os.Setenv("FOOBARINT", "44")
+	t.Setenv("FOOBARINT", "44")
 	defaultInt := 42
 
-	os.Setenv("FOOBARBOOL", "y")
+	t.Setenv("FOOBARBOOL", "y")
 	expectedBool := true
 	defaultBool := false
 
-	os.Setenv("FOOBARMAP", "foo:bar;foo1:bar1,bar2")
+	t.Setenv("FOOBARMAP", "foo:bar;foo1:bar1,bar2")
 	expectedMap := make(map[string][]string)
 	defaultMap := make(map[string][]string)
 
 	expectedMap["foo"] = []string{"bar"}
 	expectedMap["foo1"] = []string{"bar1", "bar2"}
 
-	os.Setenv("FOOBARSLICE", "item1,item2,item3")
+	t.Setenv("FOOBARSLICE", "item1,item2,item3")
 	expectedSlice := []string{"item1", "item2", "item3"}
 	defaultSlice := []string{}
 
-	os.Setenv("FOOBARSLICESEP", "itemA;itemB;itemC")
+	t.Setenv("FOOBARSLICESEP", "itemA;itemB;itemC")
 	expectedSliceSep := []string{"itemA", "itemB", "itemC"}
 	defaultSliceSep := []string{"default"}
 
-	os.Setenv("FOOPARSE", "postgres://user:pass@database.example.com:5432/mydb")
+	t.Setenv("FOOPARSE", "postgres://user:pass@database.example.com:5432/mydb")
 	expectedFooParse := "database.example.com"
 	defaultFooParse := "foobar"
 
@@ -128,13 +130,4 @@ func Test_struct_types_os_env(t *testing.T) {
 	if config.FooParse != expectedFooParse {
 		t.Error(config.FooParse, " != ", expectedFooParse)
 	}
-
-	// Cleanup
-	os.Unsetenv("FOOBAR")
-	os.Unsetenv("FOOBARINT")
-	os.Unsetenv("FOOBARBOOL")
-	os.Unsetenv("FOOBARMAP")
-	os.Unsetenv("FOOBARSLICE")
-	os.Unsetenv("FOOPARSE")
-	os.Unsetenv("FOOPARSEINT")
 }

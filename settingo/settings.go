@@ -1,340 +1,1389 @@
 package settingo
 
 import (
+	"errors"
 	"flag"
+	"fmt"
+	"io"
 	"os"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
+	"time"
+)
+
+var (
+	durationType = reflect.TypeOf(time.Duration(0))
+	osExit       = os.Exit
 )
 
 func truthiness(s string) bool {
-	thruthy := map[string]bool{
-		"y":    true,
-		"true": true,
-		"yes":  true,
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "y", "true", "yes", "1":
+		return true
+	default:
+		return false
 	}
-	return thruthy[s]
 }
 
+func splitSliceString(raw, sep string) []string {
+	if raw == "" {
+		return []string{}
+	}
+	return strings.Split(raw, sep)
+}
+
+type boolFlagValue struct {
+	val bool
+	set bool
+}
+
+func (b *boolFlagValue) String() string {
+	return strconv.FormatBool(b.val)
+}
+
+func (b *boolFlagValue) Set(s string) error {
+	b.set = true
+	if s == "" {
+		b.val = true
+		return nil
+	}
+	b.val = truthiness(s)
+	return nil
+}
+
+func (b *boolFlagValue) IsBoolFlag() bool {
+	return true
+}
+
+type encryptedPair struct {
+	key        []byte
+	ciphertext string
+}
+
+// Settings manages configuration registration, precedence resolution (`CLI > Env > Default`),
+// startup validation, secret redaction, and struct binding.
+//
+// Construct an isolated instance with [NewSettings] or use the global [SETTINGS] instance
+// via top-level package functions.
 type Settings struct {
-	msg              map[string]string
-	VarString        map[string]string
-	VarInt           map[string]int
-	VarBool          map[string]bool
-	VarMap           map[string]map[string][]string
-	VarSlice         map[string][]string
-	VarSliceSep      map[string]string
-	Parsers          map[string]func(string) string
-	ParsersInt       map[string]func(int) int
+	msg map[string]string
+	// VarString stores registered and resolved string settings keyed by normalized flag name.
+	VarString map[string]string
+	// VarInt stores registered and resolved int settings keyed by normalized flag name.
+	VarInt map[string]int
+	// VarFloat stores registered and resolved float64 settings keyed by normalized flag name.
+	VarFloat map[string]float64
+	// VarDuration stores registered and resolved time.Duration settings keyed by normalized flag name.
+	VarDuration map[string]time.Duration
+	// VarBool stores registered and resolved bool settings keyed by normalized flag name.
+	VarBool map[string]bool
+	// VarMap stores registered and resolved map[string][]string settings keyed by normalized flag name.
+	VarMap map[string]map[string][]string
+	// VarMapSeps stores transient MapSeps delimiters for VarMap entries prior to Parse completion.
+	VarMapSeps map[string]MapSeps
+	// VarDict stores registered and resolved flat map[string]string settings keyed by normalized flag name.
+	VarDict map[string]map[string]string
+	// VarDictSeps stores transient MapSeps delimiters for VarDict entries prior to Parse completion.
+	VarDictSeps map[string]MapSeps
+	// VarSlice stores registered and resolved []string settings keyed by normalized flag name.
+	VarSlice map[string][]string
+	// VarSliceSep stores transient element delimiters for VarSlice entries prior to Parse completion.
+	VarSliceSep map[string]string
+	// Parsers stores custom string transformations registered via SetParsed (cleared after Parse).
+	Parsers map[string]func(string) string
+	// ParsersInt stores custom int transformations registered via SetParsedInt (cleared after Parse).
+	ParsersInt map[string]func(int) int
+	// ParsersFloat stores custom float64 transformations registered via SetParsedFloat (cleared after Parse).
+	ParsersFloat map[string]func(float64) float64
+	// ParsersDuration stores custom time.Duration transformations registered via SetParsedDuration (cleared after Parse).
+	ParsersDuration map[string]func(time.Duration) time.Duration
+	// ContextualCasing controls flag and environment name normalization (true by default).
+	// When true, flag names normalize to lowercase for CLI flags (-port) and uppercase for
+	// environment variables (PORT). Set to false for exact case-sensitive matching.
 	ContextualCasing bool
+	// Verbose controls whether resolved non-secret settings are printed to Output at startup.
+	// It can also be enabled via --settingo-verbose on the CLI or the Verbose() ParseOption.
+	Verbose bool
+
+	// Args overrides os.Args when non-nil (Args[0] is the program name; -test.* flags are filtered automatically).
+	Args []string
+	// LookupEnv overrides os.LookupEnv when non-nil.
+	LookupEnv func(string) (string, bool)
+	// Output overrides os.Stdout for startup verbose logging when non-nil.
+	Output io.Writer
+	// ErrOutput overrides os.Stderr for --help usage and error messages when non-nil.
+	ErrOutput io.Writer
+	// ExitFunc overrides os.Exit when non-nil (invoked with 0 on --help and 1 on Parse/ParseTo failure).
+	ExitFunc func(int)
+
+	meta          map[string]*fieldMeta
+	encrypted     map[string]*encryptedPair
+	encryptedDefs map[string]string
+	explicitlySet map[string]bool
+	envSet        map[string]bool
+	cliSet        map[string]bool
+	envParseErrs  map[string]error
+	parsed        bool
 }
 
-func (s *Settings) Set(flagName, defaultVar, message string) {
+// NewSettings constructs an initialized, isolated [Settings] instance with
+// [Settings.ContextualCasing] enabled (`true`).
+func NewSettings() *Settings {
+	s := &Settings{
+		ContextualCasing: true,
+	}
+	s.ensureInit()
+	return s
+}
+
+func initMapIfNil[K comparable, V any](m *map[K]V) {
+	if *m == nil {
+		*m = make(map[K]V)
+	}
+}
+
+func (s *Settings) ensureInit() {
+	s.ensureValueMaps()
+	s.ensureMetaMaps()
+}
+
+func (s *Settings) ensureValueMaps() {
+	initMapIfNil(&s.msg)
+	initMapIfNil(&s.VarString)
+	initMapIfNil(&s.VarInt)
+	initMapIfNil(&s.VarFloat)
+	initMapIfNil(&s.VarDuration)
+	initMapIfNil(&s.VarBool)
+	initMapIfNil(&s.VarMap)
+	initMapIfNil(&s.VarMapSeps)
+	initMapIfNil(&s.VarDict)
+	initMapIfNil(&s.VarDictSeps)
+	initMapIfNil(&s.VarSlice)
+	initMapIfNil(&s.VarSliceSep)
+}
+
+func (s *Settings) ensureMetaMaps() {
+	initMapIfNil(&s.Parsers)
+	initMapIfNil(&s.ParsersInt)
+	initMapIfNil(&s.ParsersFloat)
+	initMapIfNil(&s.ParsersDuration)
+	initMapIfNil(&s.meta)
+	initMapIfNil(&s.encrypted)
+	initMapIfNil(&s.encryptedDefs)
+	initMapIfNil(&s.explicitlySet)
+	initMapIfNil(&s.envSet)
+	initMapIfNil(&s.cliSet)
+	initMapIfNil(&s.envParseErrs)
+}
+
+// Reset clears all registered settings, transient metadata, custom hooks, and parsed
+// state on s while preserving its current [Settings.ContextualCasing] value.
+func (s *Settings) Reset() {
+	contextual := s.ContextualCasing
+	*s = Settings{
+		ContextualCasing: contextual,
+	}
+	s.ensureInit()
+}
+
+// Parsed reports whether [Settings.Parse], [Settings.ParseE], [Settings.ParseTo],
+// or [Settings.ParseToE] has completed successfully on s.
+func (s *Settings) Parsed() bool {
+	return s.parsed
+}
+
+func (s *Settings) normalizeKey(flagName string) string {
 	if s.ContextualCasing {
-		flagName = strings.ToLower(flagName)
+		return strings.ToLower(flagName)
 	}
-	s.msg[flagName] = message
-	s.VarString[flagName] = defaultVar
+	return flagName
 }
 
-func (s *Settings) SetString(flagName, defaultVar, message string) {
-	s.Set(flagName, defaultVar, message)
-}
-
-func (s *Settings) SetInt(flagName string, defaultVar int, message string) {
+func (s *Settings) envKey(key string) string {
 	if s.ContextualCasing {
-		flagName = strings.ToLower(flagName)
+		return strings.ToUpper(key)
 	}
-	s.msg[flagName] = message
-	s.VarInt[flagName] = defaultVar
+	return key
 }
 
-func (s *Settings) SetBool(flagName string, defaultVar bool, message string) {
-	if s.ContextualCasing {
-		flagName = strings.ToLower(flagName)
+func (s *Settings) lookupEnv(key string) (string, bool) {
+	if s.LookupEnv != nil {
+		return s.LookupEnv(key)
 	}
-	s.msg[flagName] = message
-	s.VarBool[flagName] = defaultVar
+	return os.LookupEnv(key)
 }
 
-func (s *Settings) SetMap(flagName string, defaultVar map[string][]string, message string) {
-	if s.ContextualCasing {
-		flagName = strings.ToLower(flagName)
+func (s *Settings) args() []string {
+	if s.Args != nil {
+		return s.Args
 	}
-	s.msg[flagName] = message
-	s.VarMap[flagName] = defaultVar
+	return os.Args
 }
 
-func (s *Settings) SetSlice(flagName string, defaultVar []string, message string, sep string) {
-	if sep == "" {
-		sep = ","
+func (s *Settings) stdout() io.Writer {
+	if s.Output != nil {
+		return s.Output
 	}
-	if s.ContextualCasing {
-		flagName = strings.ToLower(flagName)
-	}
-	s.msg[flagName] = message
-	s.VarSlice[flagName] = defaultVar
-	s.VarSliceSep[flagName] = sep
+	return os.Stdout
 }
 
-func (s *Settings) SetParsed(flagName, defaultVar, message string, parserFunc func(string) string) {
-	if s.ContextualCasing {
-		flagName = strings.ToLower(flagName)
+func (s *Settings) stderr() io.Writer {
+	if s.ErrOutput != nil {
+		return s.ErrOutput
 	}
-	s.msg[flagName] = message
-	s.VarString[flagName] = defaultVar
-	s.Parsers[flagName] = parserFunc
+	return os.Stderr
 }
 
-func (s *Settings) SetParsedInt(flagName, defaultVar, message string, parserFunc func(int) int) {
-	if s.ContextualCasing {
-		flagName = strings.ToLower(flagName)
+func (s *Settings) exit(code int) {
+	if s.ExitFunc != nil {
+		s.ExitFunc(code)
+		return
 	}
-	s.msg[flagName] = message
-	s.VarString[flagName] = defaultVar
-	s.ParsersInt[flagName] = parserFunc
+	osExit(code)
 }
 
+func (s *Settings) applyOptions(key string, opts []Option) *fieldMeta {
+	m := s.meta[key]
+	if m == nil {
+		m = &fieldMeta{}
+		s.meta[key] = m
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(m)
+		}
+	}
+	return m
+}
+
+func defaultStr(val, fallback string) string {
+	if val != "" {
+		return val
+	}
+	return fallback
+}
+
+// Set registers a string setting with defaultVar, a `--help` message, and optional
+// [Option] modifiers ([Should], [ShouldIf], [Options], [Password], [Encrypted]).
+func (s *Settings) Set(flagName, defaultVar, message string, opts ...Option) {
+	s.ensureInit()
+	key := s.normalizeKey(flagName)
+	s.msg[key] = message
+	m := s.applyOptions(key, opts)
+	if m.encrypted {
+		s.encryptedDefs[key] = defaultVar
+		s.encrypted[key] = nil
+		delete(s.VarString, key)
+		return
+	}
+	s.VarString[key] = defaultVar
+}
+
+// SetString registers a string setting with defaultVar, a `--help` message, and
+// optional [Option] modifiers. It is an explicit type-named alias for [Settings.Set].
+func (s *Settings) SetString(flagName, defaultVar, message string, opts ...Option) {
+	s.Set(flagName, defaultVar, message, opts...)
+}
+
+// SetEncrypted registers a split-secret AES-256-GCM string setting (automatically
+// applying [Encrypted] and [Password]).
+//
+// At runtime, the hex-encoded 12-byte nonce + ciphertext + GCM tag is read from the
+// environment variable and the 32-byte ASCII key is read from the CLI flag. If neither
+// is set and defaultVar is non-empty without [Should], defaultVar is returned by
+// [Settings.GetEncrypted] as a local-development fallback.
+func (s *Settings) SetEncrypted(flagName, defaultVar, message string, opts ...Option) {
+	allOpts := append([]Option{Encrypted()}, opts...)
+	s.Set(flagName, defaultVar, message, allOpts...)
+}
+
+// SetInt registers an int setting with defaultVar, a `--help` message, and optional
+// [Option] modifiers. Malformed integer environment variables produce an error in
+// [Settings.ParseE] unless overridden by a valid CLI flag.
+func (s *Settings) SetInt(flagName string, defaultVar int, message string, opts ...Option) {
+	s.ensureInit()
+	key := s.normalizeKey(flagName)
+	s.msg[key] = message
+	s.VarInt[key] = defaultVar
+	s.applyOptions(key, opts)
+}
+
+// SetFloat registers a float64 setting with defaultVar, a `--help` message, and
+// optional [Option] modifiers. Malformed float environment variables produce an error
+// in [Settings.ParseE] unless overridden by a valid CLI flag.
+func (s *Settings) SetFloat(flagName string, defaultVar float64, message string, opts ...Option) {
+	s.ensureInit()
+	key := s.normalizeKey(flagName)
+	s.msg[key] = message
+	s.VarFloat[key] = defaultVar
+	s.applyOptions(key, opts)
+}
+
+// SetDuration registers a [time.Duration] setting with defaultVar, a `--help` message,
+// and optional [Option] modifiers. Environment and CLI values use [time.ParseDuration]
+// format (such as `"300ms"`, `"5s"`, `"2m"`).
+func (s *Settings) SetDuration(flagName string, defaultVar time.Duration, message string, opts ...Option) {
+	s.ensureInit()
+	key := s.normalizeKey(flagName)
+	s.msg[key] = message
+	s.VarDuration[key] = defaultVar
+	s.applyOptions(key, opts)
+}
+
+// SetBool registers a bool setting with defaultVar, a `--help` message, and optional
+// [Option] modifiers.
+//
+// Environment variables and explicit `--flag=<val>` arguments treat `"y"`, `"yes"`,
+// `"true"`, and `"1"` (case-insensitive, trimmed) as `true`, and any other non-empty
+// value as `false`. Passing a bare `-flag` or `--flag` on the command line sets `true`.
+func (s *Settings) SetBool(flagName string, defaultVar bool, message string, opts ...Option) {
+	s.ensureInit()
+	key := s.normalizeKey(flagName)
+	s.msg[key] = message
+	s.VarBool[key] = defaultVar
+	s.applyOptions(key, opts)
+}
+
+// SetMap registers a `map[string][]string` setting with defaultVar, a `--help` message,
+// and optional [Option] modifiers. Delimiters default to [ITEM_DELIMITER] (`";"`),
+// [KEY_SEP] (`":"`), and [VAL_SEP] (`","`), configurable via [WithMapSeps] or [WithSep].
+func (s *Settings) SetMap(flagName string, defaultVar map[string][]string, message string, opts ...Option) {
+	s.ensureInit()
+	key := s.normalizeKey(flagName)
+	s.msg[key] = message
+	s.VarMap[key] = defaultVar
+	m := s.applyOptions(key, opts)
+	prev := s.VarMapSeps[key]
+	s.VarMapSeps[key] = MapSeps{
+		ItemSep: defaultStr(m.itemSep, defaultStr(prev.ItemSep, ITEM_DELIMITER)),
+		KeySep:  defaultStr(m.keySep, defaultStr(prev.KeySep, KEY_SEP)),
+		ValSep:  defaultStr(m.sep, defaultStr(prev.ValSep, VAL_SEP)),
+	}
+}
+
+// SetDict registers a flat `map[string]string` setting with defaultVar, a `--help`
+// message, and optional [Option] modifiers. Delimiters default to [ITEM_DELIMITER]
+// (`";"`) and [KEY_SEP] (`":"`), configurable via [WithDictSeps].
+func (s *Settings) SetDict(flagName string, defaultVar map[string]string, message string, opts ...Option) {
+	s.ensureInit()
+	key := s.normalizeKey(flagName)
+	s.msg[key] = message
+	s.VarDict[key] = defaultVar
+	m := s.applyOptions(key, opts)
+	prev := s.VarDictSeps[key]
+	s.VarDictSeps[key] = MapSeps{
+		ItemSep: defaultStr(m.itemSep, defaultStr(prev.ItemSep, ITEM_DELIMITER)),
+		KeySep:  defaultStr(m.keySep, defaultStr(prev.KeySep, KEY_SEP)),
+	}
+}
+
+// SetSlice registers a `[]string` setting with defaultVar, a `--help` message,
+// element separator sep (defaulting to `","` when empty unless [WithSep] is given),
+// and optional [Option] modifiers. An explicitly empty `""` input from environment
+// or CLI resolves to an empty slice `[]string{}`.
+func (s *Settings) SetSlice(flagName string, defaultVar []string, message string, sep string, opts ...Option) {
+	s.ensureInit()
+	key := s.normalizeKey(flagName)
+	m := s.applyOptions(key, opts)
+	sep = defaultStr(sep, defaultStr(m.sep, ","))
+	s.msg[key] = message
+	s.VarSlice[key] = defaultVar
+	s.VarSliceSep[key] = sep
+}
+
+// SetParsed registers a string setting whose parserFunc transforms inputs supplied
+// via environment variable or CLI flag. If neither environment nor CLI provides the
+// setting, defaultVar is retained without invoking parserFunc.
+func (s *Settings) SetParsed(flagName, defaultVar, message string, parserFunc func(string) string, opts ...Option) {
+	s.ensureInit()
+	key := s.normalizeKey(flagName)
+	s.msg[key] = message
+	s.VarString[key] = defaultVar
+	s.Parsers[key] = parserFunc
+	s.applyOptions(key, opts)
+}
+
+// SetParsedInt registers an int setting (converting defaultVar via `strconv.Atoi`)
+// whose parserFunc transforms parsed integers supplied via environment variable or CLI flag.
+func (s *Settings) SetParsedInt(flagName, defaultVar, message string, parserFunc func(int) int, opts ...Option) {
+	s.ensureInit()
+	key := s.normalizeKey(flagName)
+	s.msg[key] = message
+	defInt, _ := strconv.Atoi(defaultVar)
+	s.VarInt[key] = defInt
+	s.ParsersInt[key] = parserFunc
+	s.applyOptions(key, opts)
+}
+
+// SetParsedFloat registers a float64 setting (converting defaultVar via `strconv.ParseFloat`)
+// whose parserFunc transforms parsed floats supplied via environment variable or CLI flag.
+func (s *Settings) SetParsedFloat(flagName, defaultVar, message string, parserFunc func(float64) float64, opts ...Option) {
+	s.ensureInit()
+	key := s.normalizeKey(flagName)
+	s.msg[key] = message
+	defFloat, _ := strconv.ParseFloat(defaultVar, 64)
+	s.VarFloat[key] = defFloat
+	s.ParsersFloat[key] = parserFunc
+	s.applyOptions(key, opts)
+}
+
+// SetParsedDuration registers a [time.Duration] setting (converting defaultVar via
+// [time.ParseDuration]) whose parserFunc transforms parsed durations supplied via
+// environment variable or CLI flag.
+func (s *Settings) SetParsedDuration(flagName, defaultVar, message string, parserFunc func(time.Duration) time.Duration, opts ...Option) {
+	s.ensureInit()
+	key := s.normalizeKey(flagName)
+	s.msg[key] = message
+	defDur, _ := time.ParseDuration(defaultVar)
+	s.VarDuration[key] = defDur
+	s.ParsersDuration[key] = parserFunc
+	s.applyOptions(key, opts)
+}
+
+// Get returns the resolved string value of flagName (normalized via [Settings.ContextualCasing]).
 func (s Settings) Get(flagName string) string {
-	if s.ContextualCasing {
-		flagName = strings.ToLower(flagName)
-	}
-	return s.VarString[flagName]
+	return s.VarString[s.normalizeKey(flagName)]
 }
 
+// GetInt returns the resolved int value of flagName (normalized via [Settings.ContextualCasing]).
 func (s Settings) GetInt(flagName string) int {
-	if s.ContextualCasing {
-		flagName = strings.ToLower(flagName)
-	}
-	return s.VarInt[flagName]
+	return s.VarInt[s.normalizeKey(flagName)]
 }
 
+// GetFloat returns the resolved float64 value of flagName (normalized via [Settings.ContextualCasing]).
+func (s Settings) GetFloat(flagName string) float64 {
+	return s.VarFloat[s.normalizeKey(flagName)]
+}
+
+// GetDuration returns the resolved [time.Duration] value of flagName (normalized via [Settings.ContextualCasing]).
+func (s Settings) GetDuration(flagName string) time.Duration {
+	return s.VarDuration[s.normalizeKey(flagName)]
+}
+
+// GetBool returns the resolved bool value of flagName (normalized via [Settings.ContextualCasing]).
 func (s Settings) GetBool(flagName string) bool {
-	if s.ContextualCasing {
-		flagName = strings.ToLower(flagName)
-	}
-	return s.VarBool[flagName]
+	return s.VarBool[s.normalizeKey(flagName)]
 }
 
+// GetMap returns the resolved `map[string][]string` value of flagName (normalized via [Settings.ContextualCasing]).
 func (s Settings) GetMap(flagName string) map[string][]string {
-	if s.ContextualCasing {
-		flagName = strings.ToLower(flagName)
-	}
-	return s.VarMap[flagName]
+	return s.VarMap[s.normalizeKey(flagName)]
 }
 
+// GetDict returns the resolved `map[string]string` value of flagName (normalized via [Settings.ContextualCasing]).
+func (s Settings) GetDict(flagName string) map[string]string {
+	return s.VarDict[s.normalizeKey(flagName)]
+}
+
+// GetSlice returns the resolved `[]string` value of flagName (normalized via [Settings.ContextualCasing]).
 func (s Settings) GetSlice(flagName string) []string {
-	if s.ContextualCasing {
-		flagName = strings.ToLower(flagName)
-	}
-	return s.VarSlice[flagName]
+	return s.VarSlice[s.normalizeKey(flagName)]
 }
 
-func (s *Settings) HandleCMDLineInput() {
-	parsedString := make(map[string]*string)
-	for key, val := range s.VarString {
-		var newV = flag.String(key, val, s.msg[key])
-		parsedString[key] = newV
+// GetEncrypted decrypts and returns the plaintext for a setting registered with
+// [Settings.SetEncrypted] or [Encrypted]. If neither CLI key nor environment
+// ciphertext was supplied and a non-empty default exists, GetEncrypted returns that
+// default. Otherwise it returns an error if the flag is unregistered, missing half
+// of the split secret, or fails AES-GCM authentication.
+func (s Settings) GetEncrypted(flagName string) (string, error) {
+	key := s.normalizeKey(flagName)
+	pair, ok := s.encrypted[key]
+	if !ok {
+		return "", fmt.Errorf("flag %q is not registered as encrypted", flagName)
 	}
-	parsedInt := make(map[string]*int)
-	for key, val := range s.VarInt {
-		var newV = flag.Int(key, val, s.msg[key])
-		parsedInt[key] = newV
-	}
-	parsedBool := make(map[string]*string)
-	for key, val := range s.VarBool {
-		var newV = flag.String(key, strconv.FormatBool(val), s.msg[key])
-		parsedBool[key] = newV
-	}
-	parsedMap := make(map[string]*string)
-	for key, val := range s.VarMap {
-		var newV = flag.String(key, ParseMapToLine(val), s.msg[key])
-		parsedBool[key] = newV
-	}
-	parsedSlice := make(map[string]*string)
-	for key, val := range s.VarSlice {
-		var newV = flag.String(key, strings.Join(val, s.VarSliceSep[key]), s.msg[key])
-		parsedSlice[key] = newV
-	}
-	flag.Parse()
-
-	for key, val := range parsedString {
-		if parseFunc, found := s.Parsers[key]; found {
-			s.VarString[key] = parseFunc(*val)
-		} else {
-			s.VarString[key] = *val
+	if pair == nil {
+		if def, hasDef := s.encryptedDefs[key]; hasDef && def != "" {
+			return def, nil
 		}
+		return "", fmt.Errorf("flag %q encrypted credentials not set", flagName)
 	}
-	for key, val := range parsedInt {
-		if parseFunc, found := s.ParsersInt[key]; found {
-			s.VarInt[key] = parseFunc(*val)
-		} else {
-			s.VarInt[key] = *val
-		}
-	}
-	for key, val := range parsedBool {
-		s.VarBool[key] = truthiness(*val)
-	}
-	for key, val := range parsedMap {
-		s.VarMap[key] = ParseLineToMap(*val)
-	}
-
-	for key, val := range parsedSlice {
-		s.VarSlice[key] = strings.Split(*val, s.VarSliceSep[key])
-	}
+	return Decrypt(pair.key, pair.ciphertext)
 }
 
+// MustGetEncrypted decrypts and returns an encrypted setting via [Settings.GetEncrypted],
+// panicking if an error occurs.
+func (s Settings) MustGetEncrypted(flagName string) string {
+	val, err := s.GetEncrypted(flagName)
+	if err != nil {
+		panic(err)
+	}
+	return val
+}
+
+func (s *Settings) markEnvSet(key string) {
+	s.envSet[key] = true
+	s.explicitlySet[key] = true
+}
+
+// HandleOSInput loads environment variables (via [Settings.LookupEnv] or `os.LookupEnv`)
+// into all registered settings and records any numeric or duration parse errors for
+// subsequent reporting in [Settings.ParseE]. Most callers should use [Settings.Parse]
+// or [Settings.ParseE], which invoke HandleOSInput automatically.
 func (s *Settings) HandleOSInput() {
+	s.ensureInit()
+	s.loadEnvScalars()
+	s.loadEnvCollections()
+	s.loadEnvEncrypted()
+}
+
+func (s *Settings) loadEnvScalars() {
 	for key := range s.VarString {
-		lookupKey := key
-		if s.ContextualCasing {
-			lookupKey = strings.ToUpper(key)
-		}
-		varEnv, found := os.LookupEnv(lookupKey)
-		if found {
-			s.VarString[key] = varEnv
+		if varEnv, found := s.lookupEnv(s.envKey(key)); found {
+			s.markEnvSet(key)
+			s.setResolvedString(key, varEnv)
 		}
 	}
-	for key := range s.VarInt {
-		lookupKey := key
-		if s.ContextualCasing {
-			lookupKey = strings.ToUpper(key)
-		}
-		varEnv, found := os.LookupEnv(lookupKey)
-		if found {
-			if num, err := strconv.Atoi(varEnv); err == nil {
-				s.VarInt[key] = num
-			}
-		}
-	}
+	s.loadEnvIntsAndFloats()
+	s.loadEnvDurations()
 	for key := range s.VarBool {
-		lookupKey := key
-		if s.ContextualCasing {
-			lookupKey = strings.ToUpper(key)
-		}
-		varEnv, found := os.LookupEnv(lookupKey)
-		if found {
+		if varEnv, found := s.lookupEnv(s.envKey(key)); found {
+			s.markEnvSet(key)
 			s.VarBool[key] = truthiness(varEnv)
 		}
 	}
-	for key := range s.VarMap {
-		lookupKey := key
-		if s.ContextualCasing {
-			lookupKey = strings.ToUpper(key)
+}
+
+func (s *Settings) loadEnvIntsAndFloats() {
+	for key := range s.VarInt {
+		if varEnv, found := s.lookupEnv(s.envKey(key)); found {
+			s.markEnvSet(key)
+			num, err := strconv.Atoi(varEnv)
+			if err != nil {
+				s.envParseErrs[key] = fmt.Errorf("flag: %s invalid int %q in environment variable %s: %w", key, varEnv, s.envKey(key), err)
+				continue
+			}
+			s.setResolvedInt(key, num)
 		}
-		varEnv, found := os.LookupEnv(lookupKey)
-		if found {
-			s.VarMap[key] = ParseLineToMap(varEnv)
+	}
+	for key := range s.VarFloat {
+		if varEnv, found := s.lookupEnv(s.envKey(key)); found {
+			s.markEnvSet(key)
+			num, err := strconv.ParseFloat(varEnv, 64)
+			if err != nil {
+				s.envParseErrs[key] = fmt.Errorf("flag: %s invalid float %q in environment variable %s: %w", key, varEnv, s.envKey(key), err)
+				continue
+			}
+			s.setResolvedFloat(key, num)
+		}
+	}
+}
+
+func (s *Settings) loadEnvDurations() {
+	for key := range s.VarDuration {
+		if varEnv, found := s.lookupEnv(s.envKey(key)); found {
+			s.markEnvSet(key)
+			dur, err := time.ParseDuration(varEnv)
+			if err != nil {
+				s.envParseErrs[key] = fmt.Errorf("flag: %s invalid duration %q in environment variable %s: %w", key, varEnv, s.envKey(key), err)
+				continue
+			}
+			s.setResolvedDuration(key, dur)
+		}
+	}
+}
+
+func (s *Settings) loadEnvCollections() {
+	for key := range s.VarMap {
+		if varEnv, found := s.lookupEnv(s.envKey(key)); found {
+			s.markEnvSet(key)
+			seps := s.mapSepsFor(key)
+			s.VarMap[key] = ParseLineToMapWithSeps(varEnv, seps.ItemSep, seps.KeySep, seps.ValSep)
+		}
+	}
+	for key := range s.VarDict {
+		if varEnv, found := s.lookupEnv(s.envKey(key)); found {
+			s.markEnvSet(key)
+			seps := s.dictSepsFor(key)
+			s.VarDict[key] = ParseLineToDictWithSeps(varEnv, seps.ItemSep, seps.KeySep)
 		}
 	}
 	for key := range s.VarSlice {
-		lookupKey := key
-		if s.ContextualCasing {
-			lookupKey = strings.ToUpper(key)
-		}
-		varEnv, found := os.LookupEnv(lookupKey)
-		if found {
-			s.VarSlice[key] = strings.Split(varEnv, s.VarSliceSep[key])
+		if varEnv, found := s.lookupEnv(s.envKey(key)); found {
+			s.markEnvSet(key)
+			s.VarSlice[key] = splitSliceString(varEnv, defaultStr(s.VarSliceSep[key], ","))
 		}
 	}
 }
 
-func (s *Settings) Parse() {
+func (s *Settings) loadEnvEncrypted() {
+	for key := range s.encrypted {
+		if varEnv, found := s.lookupEnv(s.envKey(key)); found {
+			s.markEnvSet(key)
+			if s.encrypted[key] == nil {
+				s.encrypted[key] = &encryptedPair{}
+			}
+			s.encrypted[key].ciphertext = varEnv
+		}
+	}
+}
+
+func (s *Settings) setResolvedString(key, val string) {
+	if parseFunc, found := s.Parsers[key]; found {
+		s.VarString[key] = parseFunc(val)
+		return
+	}
+	s.VarString[key] = val
+}
+
+func (s *Settings) setResolvedInt(key string, val int) {
+	if parseFunc, found := s.ParsersInt[key]; found {
+		s.VarInt[key] = parseFunc(val)
+		return
+	}
+	s.VarInt[key] = val
+}
+
+func (s *Settings) setResolvedFloat(key string, val float64) {
+	if parseFunc, found := s.ParsersFloat[key]; found {
+		s.VarFloat[key] = parseFunc(val)
+		return
+	}
+	s.VarFloat[key] = val
+}
+
+func (s *Settings) setResolvedDuration(key string, val time.Duration) {
+	if parseFunc, found := s.ParsersDuration[key]; found {
+		s.VarDuration[key] = parseFunc(val)
+		return
+	}
+	s.VarDuration[key] = val
+}
+
+func (s *Settings) mapSepsFor(key string) MapSeps {
+	seps := s.VarMapSeps[key]
+	return MapSeps{
+		ItemSep: defaultStr(seps.ItemSep, ITEM_DELIMITER),
+		KeySep:  defaultStr(seps.KeySep, KEY_SEP),
+		ValSep:  defaultStr(seps.ValSep, VAL_SEP),
+	}
+}
+
+func (s *Settings) dictSepsFor(key string) MapSeps {
+	seps := s.VarDictSeps[key]
+	return MapSeps{
+		ItemSep: defaultStr(seps.ItemSep, ITEM_DELIMITER),
+		KeySep:  defaultStr(seps.KeySep, KEY_SEP),
+	}
+}
+
+type cliBindings struct {
+	verbose   bool
+	strings   map[string]*string
+	ints      map[string]*int
+	floats    map[string]*float64
+	durations map[string]*time.Duration
+	bools     map[string]*boolFlagValue
+	maps      map[string]*string
+	dicts     map[string]*string
+	slices    map[string]*string
+	encrypted map[string]*string
+}
+
+func (s *Settings) registerCLIFlags(fs *flag.FlagSet) *cliBindings {
+	b := &cliBindings{
+		strings:   make(map[string]*string, len(s.VarString)),
+		ints:      make(map[string]*int, len(s.VarInt)),
+		floats:    make(map[string]*float64, len(s.VarFloat)),
+		durations: make(map[string]*time.Duration, len(s.VarDuration)),
+		bools:     make(map[string]*boolFlagValue, len(s.VarBool)),
+		maps:      make(map[string]*string, len(s.VarMap)),
+		dicts:     make(map[string]*string, len(s.VarDict)),
+		slices:    make(map[string]*string, len(s.VarSlice)),
+		encrypted: make(map[string]*string, len(s.encrypted)),
+	}
+	fs.BoolVar(&b.verbose, "settingo-verbose", false, "Print resolved settings at startup")
+	s.registerScalarCLIFlags(fs, b)
+	s.registerDurationAndEncryptedCLIFlags(fs, b)
+	s.registerCollectionCLIFlags(fs, b)
+	return b
+}
+
+func (s *Settings) registerScalarCLIFlags(fs *flag.FlagSet, b *cliBindings) {
+	for key, val := range s.VarString {
+		b.strings[key] = fs.String(key, val, s.msg[key])
+	}
+	for key, val := range s.VarInt {
+		b.ints[key] = fs.Int(key, val, s.msg[key])
+	}
+	for key, val := range s.VarFloat {
+		b.floats[key] = fs.Float64(key, val, s.msg[key])
+	}
+	for key, val := range s.VarBool {
+		bv := &boolFlagValue{val: val}
+		fs.Var(bv, key, s.msg[key])
+		b.bools[key] = bv
+	}
+}
+
+func (s *Settings) registerDurationAndEncryptedCLIFlags(fs *flag.FlagSet, b *cliBindings) {
+	for key, val := range s.VarDuration {
+		b.durations[key] = fs.Duration(key, val, s.msg[key])
+	}
+	for key := range s.encrypted {
+		b.encrypted[key] = fs.String(key, "", s.msg[key])
+	}
+}
+
+func (s *Settings) registerCollectionCLIFlags(fs *flag.FlagSet, b *cliBindings) {
+	for key, val := range s.VarMap {
+		seps := s.mapSepsFor(key)
+		b.maps[key] = fs.String(key, ParseMapToLineWithSeps(val, seps.ItemSep, seps.KeySep, seps.ValSep), s.msg[key])
+	}
+	for key, val := range s.VarDict {
+		seps := s.dictSepsFor(key)
+		b.dicts[key] = fs.String(key, ParseDictToLineWithSeps(val, seps.ItemSep, seps.KeySep), s.msg[key])
+	}
+	for key, val := range s.VarSlice {
+		sep := defaultStr(s.VarSliceSep[key], ",")
+		b.slices[key] = fs.String(key, strings.Join(val, sep), s.msg[key])
+	}
+}
+
+// HandleCMDLineInput parses CLI arguments (from [Settings.Args] or `os.Args`,
+// automatically stripping Go `-test.*` runner flags) using an isolated [flag.FlagSet]
+// without mutating `flag.CommandLine`.
+//
+// Passing `-h` or `--help` writes generated usage to [Settings.ErrOutput] (`os.Stderr`
+// by default) and invokes [Settings.ExitFunc] (`os.Exit(0)` by default). Valid CLI
+// overrides clear any malformed lower-precedence environment parse errors for the same flag.
+func (s *Settings) HandleCMDLineInput() error {
+	s.ensureInit()
+	progName, cliArgs := s.programAndCLIArgs()
+	fs := flag.NewFlagSet(progName, flag.ContinueOnError)
+	fs.SetOutput(s.stderr())
+
+	bindings := s.registerCLIFlags(fs)
+	if err := fs.Parse(cliArgs); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			s.exit(0)
+		}
+		return err
+	}
+
+	visited := s.recordVisitedFlags(fs)
+	if bindings.verbose {
+		s.Verbose = true
+	}
+	s.applyScalarCLIFlags(bindings, visited)
+	s.applyDurationAndEncryptedCLIFlags(bindings, visited)
+	s.applyCollectionCLIFlags(bindings, visited)
+	return nil
+}
+
+func (s *Settings) programAndCLIArgs() (string, []string) {
+	rawArgs := s.args()
+	if len(rawArgs) == 0 {
+		return "settingo", nil
+	}
+	return rawArgs[0], filterTestRunnerArgs(rawArgs[1:])
+}
+
+func (s *Settings) recordVisitedFlags(fs *flag.FlagSet) map[string]bool {
+	visited := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		visited[f.Name] = true
+		if f.Name != "settingo-verbose" {
+			s.cliSet[f.Name] = true
+			s.explicitlySet[f.Name] = true
+			// Valid CLI override supersedes any malformed lower-precedence env var for the same flag.
+			delete(s.envParseErrs, f.Name)
+		}
+	})
+	return visited
+}
+
+func (s *Settings) applyScalarCLIFlags(b *cliBindings, visited map[string]bool) {
+	for key, val := range b.strings {
+		if visited[key] {
+			s.setResolvedString(key, *val)
+		}
+	}
+	for key, val := range b.ints {
+		if visited[key] {
+			s.setResolvedInt(key, *val)
+		}
+	}
+	for key, val := range b.floats {
+		if visited[key] {
+			s.setResolvedFloat(key, *val)
+		}
+	}
+	for key, bv := range b.bools {
+		if visited[key] {
+			s.VarBool[key] = bv.val
+		}
+	}
+}
+
+func (s *Settings) applyDurationAndEncryptedCLIFlags(b *cliBindings, visited map[string]bool) {
+	for key, val := range b.durations {
+		if visited[key] {
+			s.setResolvedDuration(key, *val)
+		}
+	}
+	for key, val := range b.encrypted {
+		if visited[key] {
+			if s.encrypted[key] == nil {
+				s.encrypted[key] = &encryptedPair{}
+			}
+			s.encrypted[key].key = []byte(*val)
+		}
+	}
+}
+
+func (s *Settings) applyCollectionCLIFlags(b *cliBindings, visited map[string]bool) {
+	for key, val := range b.maps {
+		if visited[key] {
+			seps := s.mapSepsFor(key)
+			s.VarMap[key] = ParseLineToMapWithSeps(*val, seps.ItemSep, seps.KeySep, seps.ValSep)
+		}
+	}
+	for key, val := range b.dicts {
+		if visited[key] {
+			seps := s.dictSepsFor(key)
+			s.VarDict[key] = ParseLineToDictWithSeps(*val, seps.ItemSep, seps.KeySep)
+		}
+	}
+	for key, val := range b.slices {
+		if visited[key] {
+			s.VarSlice[key] = splitSliceString(*val, defaultStr(s.VarSliceSep[key], ","))
+		}
+	}
+}
+
+func isTestRunnerFlag(arg string) bool {
+	return strings.HasPrefix(arg, "-test.") || strings.HasPrefix(arg, "--test.")
+}
+
+func filterTestRunnerArgs(args []string) []string {
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if !isTestRunnerFlag(arg) {
+			out = append(out, arg)
+			continue
+		}
+		if !strings.Contains(arg, "=") && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+			i++
+		}
+	}
+	return out
+}
+
+func (s *Settings) valueAsStrings(key string) []string {
+	if _, isEnc := s.encrypted[key]; isEnc {
+		if dec, err := s.GetEncrypted(key); err == nil {
+			return []string{dec}
+		}
+		return nil
+	}
+	return s.nonEncryptedValueAsStrings(key)
+}
+
+func (s *Settings) nonEncryptedValueAsStrings(key string) []string {
+	if v, ok := s.VarString[key]; ok {
+		return []string{v}
+	}
+	if v, ok := s.VarInt[key]; ok {
+		return []string{strconv.Itoa(v)}
+	}
+	if v, ok := s.VarFloat[key]; ok {
+		return []string{strconv.FormatFloat(v, 'g', -1, 64)}
+	}
+	if v, ok := s.VarDuration[key]; ok {
+		return []string{v.String()}
+	}
+	if v, ok := s.VarBool[key]; ok {
+		return []string{strconv.FormatBool(v)}
+	}
+	return s.VarSlice[key]
+}
+
+func (s *Settings) collectEnvParseErrors() []error {
+	if len(s.envParseErrs) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(s.envParseErrs))
+	for k := range s.envParseErrs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	errs := make([]error, 0, len(keys))
+	for _, k := range keys {
+		errs = append(errs, s.envParseErrs[k])
+	}
+	return errs
+}
+
+func (s *Settings) validate() error {
+	errs := s.collectEnvParseErrors()
+
+	keys := make([]string, 0, len(s.meta))
+	for k := range s.meta {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	for _, key := range keys {
+		if m := s.meta[key]; m != nil {
+			errs = append(errs, s.validateShould(key, m)...)
+			errs = append(errs, s.validateShouldIf(key, m)...)
+			if s.envParseErrs[key] == nil {
+				errs = append(errs, s.validateOptions(key, m)...)
+			}
+			errs = append(errs, s.validateEncrypted(key, m)...)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (s *Settings) validateShould(key string, m *fieldMeta) []error {
+	if m.should && !m.encrypted && !s.explicitlySet[key] {
+		return []error{fmt.Errorf("flag: %s %s: should be set", key, s.msg[key])}
+	}
+	return nil
+}
+
+func (s *Settings) validateShouldIf(key string, m *fieldMeta) []error {
+	if len(m.shouldIf) == 0 || s.explicitlySet[key] {
+		return nil
+	}
+	normPrereqs := make([]string, 0, len(m.shouldIf))
+	for _, prereq := range m.shouldIf {
+		np := s.normalizeKey(prereq)
+		if !s.explicitlySet[np] {
+			return nil
+		}
+		normPrereqs = append(normPrereqs, np)
+	}
+	return []error{fmt.Errorf("flag: %s must be set when %v are set", key, normPrereqs)}
+}
+
+func (s *Settings) validateOptions(key string, m *fieldMeta) []error {
+	if !m.hasOpts {
+		return nil
+	}
+	allowed := make(map[string]bool, len(m.options))
+	for _, opt := range m.options {
+		allowed[opt] = true
+	}
+	var errs []error
+	for _, val := range s.valueAsStrings(key) {
+		if !allowed[val] {
+			errs = append(errs, fmt.Errorf("flag: %s %v: is not part of allowed options %v", key, val, m.options))
+		}
+	}
+	return errs
+}
+
+func (s *Settings) validateEncrypted(key string, m *fieldMeta) []error {
+	if !m.encrypted {
+		return nil
+	}
+	hasEnv, hasCLI := s.envSet[key], s.cliSet[key]
+	if !hasEnv && !hasCLI {
+		if !m.should && s.encryptedDefs[key] != "" {
+			return nil
+		}
+		return []error{fmt.Errorf("flag: %s encrypted setting requires both environment variable (%s) and CLI flag (-%s)", key, s.envKey(key), key)}
+	}
+	if !hasEnv {
+		return []error{fmt.Errorf("flag: %s encrypted setting missing ciphertext in environment variable %s", key, s.envKey(key))}
+	}
+	if !hasCLI {
+		return []error{fmt.Errorf("flag: %s encrypted setting missing key in CLI flag -%s", key, key)}
+	}
+	if _, err := s.GetEncrypted(key); err != nil {
+		return []error{fmt.Errorf("flag: %s %w", key, err)}
+	}
+	return nil
+}
+
+func (s *Settings) collectDisplayVars() map[string]string {
+	all := make(map[string]string)
+	for k, v := range s.VarString {
+		all[k] = v
+	}
+	for k, v := range s.VarInt {
+		all[k] = strconv.Itoa(v)
+	}
+	for k, v := range s.VarFloat {
+		all[k] = strconv.FormatFloat(v, 'g', -1, 64)
+	}
+	for k, v := range s.VarDuration {
+		all[k] = v.String()
+	}
+	s.collectCollectionDisplayVars(all)
+	return all
+}
+
+func (s *Settings) collectCollectionDisplayVars(all map[string]string) {
+	for k, v := range s.VarBool {
+		all[k] = strconv.FormatBool(v)
+	}
+	for k, v := range s.VarSlice {
+		all[k] = fmt.Sprintf("%v", v)
+	}
+	for k, v := range s.VarDict {
+		all[k] = fmt.Sprintf("%v", v)
+	}
+	for k, v := range s.VarMap {
+		all[k] = fmt.Sprintf("%v", v)
+	}
+}
+
+func (s *Settings) isRedacted(key string) bool {
+	m := s.meta[key]
+	return m != nil && (m.password || m.encrypted)
+}
+
+func (s *Settings) printStartupVars() {
+	if !s.Verbose {
+		return
+	}
+	prog, _ := s.programAndCLIArgs()
+	out := s.stdout()
+	_, _ = fmt.Fprintf(out, "starting %s with vars:\n", prog)
+
+	all := s.collectDisplayVars()
+	keys := make([]string, 0, len(all))
+	for k := range all {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	for _, k := range keys {
+		if !s.isRedacted(k) {
+			_, _ = fmt.Fprintf(out, "\t-%s: %s\n", k, all[k])
+		}
+	}
+}
+
+func (s *Settings) cleanTransientMetadata() {
+	s.msg = nil
+	s.Parsers = nil
+	s.ParsersInt = nil
+	s.ParsersFloat = nil
+	s.ParsersDuration = nil
+	s.VarSliceSep = nil
+	s.VarMapSeps = nil
+	s.VarDictSeps = nil
+	s.meta = nil
+	s.explicitlySet = nil
+	s.envSet = nil
+	s.cliSet = nil
+	s.envParseErrs = nil
+}
+
+// ParseE resolves settings on s in `CLI > Environment > Default` order, runs all
+// validations without short-circuiting (combining failures via [errors.Join]), prints
+// non-redacted startup settings when [Settings.Verbose] or `--settingo-verbose` is active,
+// releases transient registration metadata, and marks s as parsed.
+//
+// ParseE does not call `os.Exit(1)` on validation or flag syntax errors (note that
+// `--help` still invokes [Settings.ExitFunc](0)). Calling ParseE a second time on an
+// already parsed instance returns an error unless [Settings.Reset] is called first.
+func (s *Settings) ParseE(opts ...ParseOption) error {
+	s.ensureInit()
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	if s.parsed {
+		return errors.New("there is a saying... if you're parsed you can't be parsed again")
+	}
+
 	s.HandleOSInput()
-	s.HandleCMDLineInput()
+	if err := s.HandleCMDLineInput(); err != nil {
+		return err
+	}
+	if err := s.validate(); err != nil {
+		return err
+	}
+
+	s.printStartupVars()
+	s.cleanTransientMetadata()
+	s.parsed = true
+	return nil
 }
 
-func (s *Settings) ParseTo(to interface{}) {
+// Parse resolves settings on s via [Settings.ParseE]. If an error other than
+// [flag.ErrHelp] occurs, Parse writes the error to [Settings.ErrOutput] (`os.Stderr`
+// by default) and calls [Settings.ExitFunc](1) (`os.Exit(1)` by default).
+func (s *Settings) Parse(opts ...ParseOption) {
+	if err := s.ParseE(opts...); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return
+		}
+		_, _ = fmt.Fprintln(s.stderr(), err)
+		s.exit(1)
+	}
+}
+
+// ParseToE registers exported struct fields from `to` via [Settings.LoadStruct],
+// resolves and validates settings via [Settings.ParseE], and writes resolved values
+// back into `to` via [Settings.UpdateStructE] without calling `os.Exit(1)` on error.
+func (s *Settings) ParseToE(to interface{}, opts ...ParseOption) error {
+	if s.parsed {
+		return errors.New("there is a saying... if you're parsed you can't be parsed again")
+	}
 	s.LoadStruct(to)
-	s.Parse()
-	s.UpdateStruct(to)
+	if err := s.ParseE(opts...); err != nil {
+		return err
+	}
+	return s.UpdateStructE(to)
 }
 
-// LoadStruct registers a struct's fields with SETTINGS
+// ParseTo registers exported struct fields from `to`, resolves and validates settings,
+// and populates `to`. On error, ParseTo writes to [Settings.ErrOutput] and calls
+// [Settings.ExitFunc](1) (`os.Exit(1)` by default).
+func (s *Settings) ParseTo(to interface{}, opts ...ParseOption) {
+	if err := s.ParseToE(to, opts...); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return
+		}
+		_, _ = fmt.Fprintln(s.stderr(), err)
+		s.exit(1)
+	}
+}
+
+func derefStructValue(cfg interface{}, requirePtr bool) (reflect.Value, bool) {
+	val := reflect.ValueOf(cfg)
+	if requirePtr {
+		if val.Kind() != reflect.Pointer || val.IsNil() {
+			return reflect.Value{}, false
+		}
+		val = val.Elem()
+	} else if val.Kind() == reflect.Pointer {
+		if val.IsNil() {
+			return reflect.Value{}, false
+		}
+		val = val.Elem()
+	}
+	if !val.IsValid() || val.Kind() != reflect.Struct {
+		return reflect.Value{}, false
+	}
+	return val, true
+}
+
+// LoadStruct inspects exported fields of `cfg` (a struct value or non-nil struct pointer),
+// using each field's current Go value as the default and parsing its `settingo:"..."`
+// struct tag for help text, validation rules, delimiters, and encryption directives.
+//
+// Supported field types are `string`, `int`, `float32`, `float64`, `time.Duration`,
+// `bool`, `[]string`, `map[string]string`, and `map[string][]string`.
+// Most callers can call [Settings.ParseTo] or [Settings.ParseToE], which combine
+// LoadStruct, [Settings.ParseE], and [Settings.UpdateStructE]; calling LoadStruct
+// directly is useful when combining struct fields with custom `SetParsed*` registrations.
 func (s *Settings) LoadStruct(cfg interface{}) {
-	val := reflect.ValueOf(cfg)
-	if val.Kind() == reflect.Ptr {
-		val = val.Elem()
+	s.ensureInit()
+	val, ok := derefStructValue(cfg, false)
+	if !ok {
+		return
 	}
 	typ := val.Type()
-
 	for i := 0; i < typ.NumField(); i++ {
 		field := typ.Field(i)
-		value := val.Field(i)
-		name := strings.ToUpper(field.Name)
-		help := field.Tag.Get("settingo")
-
-		switch value.Kind() {
-		case reflect.String:
-			s.SetString(name, value.String(), help)
-		case reflect.Int:
-			s.SetInt(name, int(value.Int()), help)
-		case reflect.Bool:
-			s.SetBool(name, value.Bool(), help)
-		case reflect.Slice:
-			if value.Type().Elem().Kind() == reflect.String {
-				slice := make([]string, value.Len())
-				for i := 0; i < value.Len(); i++ {
-					slice[i] = value.Index(i).String()
-				}
-				s.SetSlice(name, slice, help, s.VarSliceSep[strings.ToLower(name)])
-			}
-		case reflect.Map:
-			if value.Type().Key().Kind() == reflect.String &&
-				value.Type().Elem().Kind() == reflect.Slice &&
-				value.Type().Elem().Elem().Kind() == reflect.String {
-				m := value.Interface().(map[string][]string)
-				s.SetMap(name, m, help)
-			}
+		if field.IsExported() {
+			s.loadStructField(field, val.Field(i))
 		}
 	}
 }
 
-// UpdateStruct updates a struct with values from SETTINGS after Parse()
-func (s *Settings) UpdateStruct(cfg interface{}) {
-	val := reflect.ValueOf(cfg)
-	if val.Kind() == reflect.Ptr {
-		val = val.Elem()
+func (s *Settings) loadStructField(field reflect.StructField, value reflect.Value) {
+	name := strings.ToUpper(field.Name)
+	help, meta := parseStructTag(field.Tag.Get("settingo"))
+	opts := metaToOptions(meta)
+
+	if value.Type() == durationType {
+		s.SetDuration(name, time.Duration(value.Int()), help, opts...)
+		return
+	}
+	s.loadStructBasicOrCollectionField(name, help, meta, opts, value)
+}
+
+func (s *Settings) loadStructBasicOrCollectionField(name, help string, meta fieldMeta, opts []Option, value reflect.Value) {
+	switch value.Kind() {
+	case reflect.String:
+		s.SetString(name, value.String(), help, opts...)
+	case reflect.Int:
+		s.SetInt(name, int(value.Int()), help, opts...)
+	case reflect.Float32, reflect.Float64:
+		s.SetFloat(name, extractDefaultFloat(value), help, opts...)
+	case reflect.Bool:
+		s.SetBool(name, value.Bool(), help, opts...)
+	case reflect.Slice:
+		s.loadStructSliceField(name, help, meta, opts, value)
+	case reflect.Map:
+		s.loadStructMapField(name, help, meta, opts, value)
+	}
+}
+
+func extractDefaultFloat(value reflect.Value) float64 {
+	defFloat := value.Float()
+	if value.Kind() == reflect.Float32 {
+		defFloat, _ = strconv.ParseFloat(strconv.FormatFloat(defFloat, 'g', -1, 32), 64)
+	}
+	return defFloat
+}
+
+func (s *Settings) loadStructSliceField(name, help string, meta fieldMeta, opts []Option, value reflect.Value) {
+	if value.Type().Elem().Kind() != reflect.String {
+		return
+	}
+	slice := make([]string, value.Len())
+	for j := 0; j < value.Len(); j++ {
+		slice[j] = value.Index(j).String()
+	}
+	sep := defaultStr(meta.sep, s.VarSliceSep[s.normalizeKey(name)])
+	s.SetSlice(name, slice, help, sep, opts...)
+}
+
+func (s *Settings) loadStructMapField(name, help string, meta fieldMeta, opts []Option, value reflect.Value) {
+	if value.Type().Key().Kind() != reflect.String {
+		return
+	}
+	elemType := value.Type().Elem()
+	if elemType.Kind() == reflect.Slice && elemType.Elem().Kind() == reflect.String {
+		if meta.itemSep != "" || meta.keySep != "" || meta.sep != "" {
+			opts = append(opts, WithMapSeps(meta.itemSep, meta.keySep, meta.sep))
+		}
+		s.SetMap(name, copyReflectMapOfSlices(value), help, opts...)
+	} else if elemType.Kind() == reflect.String {
+		s.SetDict(name, copyReflectDict(value), help, opts...)
+	}
+}
+
+func copyReflectMapOfSlices(value reflect.Value) map[string][]string {
+	m := make(map[string][]string, value.Len())
+	iter := value.MapRange()
+	for iter.Next() {
+		vSlice := iter.Value()
+		copied := make([]string, vSlice.Len())
+		for j := 0; j < vSlice.Len(); j++ {
+			copied[j] = vSlice.Index(j).String()
+		}
+		m[iter.Key().String()] = copied
+	}
+	return m
+}
+
+func copyReflectDict(value reflect.Value) map[string]string {
+	d := make(map[string]string, value.Len())
+	iter := value.MapRange()
+	for iter.Next() {
+		d[iter.Key().String()] = iter.Value().String()
+	}
+	return d
+}
+
+// UpdateStructE writes resolved values from s into the exported fields of `cfg`
+// (which must be a non-nil pointer to a struct), returning any error encountered
+// while decrypting `encrypted` fields. Non-pointer or nil inputs are ignored cleanly.
+func (s *Settings) UpdateStructE(cfg interface{}) error {
+	val, ok := derefStructValue(cfg, true)
+	if !ok {
+		return nil
 	}
 	typ := val.Type()
-
 	for i := 0; i < typ.NumField(); i++ {
 		field := typ.Field(i)
 		value := val.Field(i)
-		name := strings.ToUpper(field.Name)
-
-		switch value.Kind() {
-		case reflect.String:
-			value.SetString(s.Get(name))
-		case reflect.Int:
-			value.SetInt(int64(s.GetInt(name)))
-		case reflect.Bool:
-			value.SetBool(s.GetBool(name))
-		case reflect.Slice:
-			if value.Type().Elem().Kind() == reflect.String {
-				slice := s.GetSlice(name)
-				newSlice := reflect.MakeSlice(value.Type(), len(slice), len(slice))
-				for i, s := range slice {
-					newSlice.Index(i).SetString(s)
-				}
-				value.Set(newSlice)
-			}
-		case reflect.Map:
-			if value.Type().Key().Kind() == reflect.String &&
-				value.Type().Elem().Kind() == reflect.Slice &&
-				value.Type().Elem().Elem().Kind() == reflect.String {
-				m := s.GetMap(name)
-				newMap := reflect.MakeMap(value.Type())
-				for k, v := range m {
-					sliceValue := reflect.MakeSlice(value.Type().Elem(), len(v), len(v))
-					for i, s := range v {
-						sliceValue.Index(i).SetString(s)
-					}
-					newMap.SetMapIndex(reflect.ValueOf(k), sliceValue)
-				}
-				value.Set(newMap)
+		if field.IsExported() && value.CanSet() {
+			if err := s.updateStructField(strings.ToUpper(field.Name), value); err != nil {
+				return err
 			}
 		}
 	}
+	return nil
+}
+
+func (s *Settings) updateStructField(name string, value reflect.Value) error {
+	if value.Type() == durationType {
+		value.SetInt(int64(s.GetDuration(name)))
+		return nil
+	}
+	switch value.Kind() {
+	case reflect.String:
+		return s.updateStructStringField(name, value)
+	case reflect.Int:
+		value.SetInt(int64(s.GetInt(name)))
+	case reflect.Float32, reflect.Float64:
+		value.SetFloat(s.GetFloat(name))
+	case reflect.Bool:
+		value.SetBool(s.GetBool(name))
+	case reflect.Slice:
+		s.updateStructSliceField(name, value)
+	case reflect.Map:
+		s.updateStructMapField(name, value)
+	}
+	return nil
+}
+
+func (s *Settings) updateStructStringField(name string, value reflect.Value) error {
+	if _, isEnc := s.encrypted[s.normalizeKey(name)]; isEnc {
+		decrypted, err := s.GetEncrypted(name)
+		if err != nil {
+			return err
+		}
+		value.SetString(decrypted)
+		return nil
+	}
+	value.SetString(s.Get(name))
+	return nil
+}
+
+func (s *Settings) updateStructSliceField(name string, value reflect.Value) {
+	if value.Type().Elem().Kind() != reflect.String {
+		return
+	}
+	slice := s.GetSlice(name)
+	newSlice := reflect.MakeSlice(value.Type(), len(slice), len(slice))
+	for j, str := range slice {
+		newSlice.Index(j).SetString(str)
+	}
+	value.Set(newSlice)
+}
+
+func (s *Settings) updateStructMapField(name string, value reflect.Value) {
+	if value.Type().Key().Kind() != reflect.String {
+		return
+	}
+	elemType := value.Type().Elem()
+	if elemType.Kind() == reflect.Slice && elemType.Elem().Kind() == reflect.String {
+		setReflectMapOfSlices(value, s.GetMap(name))
+	} else if elemType.Kind() == reflect.String {
+		setReflectDict(value, s.GetDict(name))
+	}
+}
+
+func setReflectMapOfSlices(value reflect.Value, m map[string][]string) {
+	newMap := reflect.MakeMap(value.Type())
+	elemType := value.Type().Elem()
+	for k, v := range m {
+		sliceValue := reflect.MakeSlice(elemType, len(v), len(v))
+		for j, str := range v {
+			sliceValue.Index(j).SetString(str)
+		}
+		newMap.SetMapIndex(reflect.ValueOf(k), sliceValue)
+	}
+	value.Set(newMap)
+}
+
+func setReflectDict(value reflect.Value, d map[string]string) {
+	newMap := reflect.MakeMap(value.Type())
+	for k, v := range d {
+		newMap.SetMapIndex(reflect.ValueOf(k), reflect.ValueOf(v))
+	}
+	value.Set(newMap)
+}
+
+// UpdateStruct writes resolved values from s into the exported fields of `cfg`
+// (a non-nil pointer to a struct), discarding any decryption error. Prefer
+// [Settings.UpdateStructE] or [Settings.ParseToE] when handling encrypted fields.
+func (s *Settings) UpdateStruct(cfg interface{}) {
+	_ = s.UpdateStructE(cfg)
 }

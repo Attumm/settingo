@@ -1,0 +1,17 @@
+# Binaries & release build artifacts
+/dist/
+/build_stage/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.txt
+*.coverprofile
+
+# IDE / OS files
+.idea/
+.vscode/
+.DS_Store
