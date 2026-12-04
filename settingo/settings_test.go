@@ -2,7 +2,6 @@ package settingo
 
 import (
 	"net/url"
-	"os"
 	"reflect"
 	"testing"
 )
@@ -19,6 +18,8 @@ type TestConfig struct {
 }
 
 func Test_struct_types_default(t *testing.T) {
+	Reset()
+	t.Cleanup(Reset)
 
 	expected := "default_value_for_foobar"
 	expectedInt := 42
@@ -28,16 +29,16 @@ func Test_struct_types_default(t *testing.T) {
 	expectedMap["foo"] = []string{"bar"}
 	expectedMap["foo1"] = []string{"bar1", "bar2"}
 
-	os.Setenv("FOOBARSLICE", "item1,item2,item3")
+	t.Setenv("FOOBARSLICE", "item1,item2,item3")
 	expectedSlice := []string{"item1", "item2", "item3"}
 
-	os.Setenv("FOOBARSLICESEP", "itemA;itemB;itemC")
+	t.Setenv("FOOBARSLICESEP", "itemA;itemB;itemC")
 	expectedSliceSep := []string{"itemA", "itemB", "itemC"}
 
-	os.Setenv("FOOBARSLICEEMPTYSEP", "valA,valB,valC")
+	t.Setenv("FOOBARSLICEEMPTYSEP", "valA,valB,valC")
 	expectedSliceEmptySep := []string{"valA", "valB", "valC"}
 
-	os.Setenv("FOOPARSE", "postgres://user:pass@database.example.com:5432/mydb")
+	t.Setenv("FOOPARSE", "postgres://user:pass@database.example.com:5432/mydb")
 	expectedFooParse := "database.example.com"
 
 	// Parser that extracts hostname from database URL

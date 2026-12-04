@@ -1,28 +1,75 @@
 name: CI
+
 on:
   push:
-    branches: [ main ]
+    branches:
+      - "**"
   pull_request:
-    branches: [ main ]
+    branches:
+      - "**"
 
 permissions:
   contents: read
 
 jobs:
-  test:
-    name: Test and Coverage
+  verify:
+    name: Verify
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout code
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
+
       - name: Set up Go
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@v5
         with:
-          go-version: '1.21'
-      - name: Run tests with coverage
+          go-version: "1.26.x"
+          cache-dependency-path: go.tool.sum
+
+      - name: Install pinned dev/testing tools from go.tool.mod
         run: |
-          go test -coverprofile=coverage.txt ./...
+          bash scripts/build_dev.sh
+
+      - name: Run full verification suite (verify.sh)
+        run: |
+          bash scripts/verify.sh
+
+      - name: Generate atomic coverage profile for Codecov
+        run: |
+          go test -race -covermode=atomic -coverprofile=coverage.txt ./...
+
       - name: Upload coverage reports to Codecov
         uses: codecov/codecov-action@v5
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
+          files: ./coverage.txt
+          fail_ci_if_error: false
+
+  compatibility:
+    name: Floor Go Compatibility (${{ matrix.go-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        go-version: ["1.24.x"]
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go ${{ matrix.go-version }}
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go-version }}
+          cache: false
+
+      - name: Verify production go.mod floor and zero external dependencies
+        run: |
+          grep -qx 'go 1.24.0' go.mod
+          ! grep -Eq '^(require|replace|retract|tool)\b' go.mod
+
+      - name: Run unit tests on floor Go version
+        env:
+          GOTOOLCHAIN: local
+        run: |
+          go vet ./...
+          go test -race -cover ./...

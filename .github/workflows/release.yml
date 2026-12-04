@@ -1,0 +1,111 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+      - "v*-pre-release"
+
+permissions:
+  contents: read
+
+jobs:
+  build-cli:
+    name: Build CLI Binaries
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          cache-dependency-path: go.tool.sum
+
+      - name: Install pinned dev/testing tools from go.tool.mod
+        run: |
+          bash scripts/build_dev.sh
+
+      - name: Run full verification suite (verify.sh)
+        run: |
+          bash scripts/verify.sh
+
+      - name: Cross-compile and package static CLI release archives
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          mkdir -p dist build_stage
+          targets=(
+            "linux amd64"
+            "linux arm64"
+            "darwin amd64"
+            "darwin arm64"
+            "windows amd64"
+            "windows arm64"
+          )
+          for target in "${targets[@]}"; do
+            read -r goos goarch <<< "$target"
+            stage_dir="build_stage/settingo_${goos}_${goarch}"
+            mkdir -p "$stage_dir"
+            cp LICENSE README.md "$stage_dir/"
+
+            if [ "$goos" = "windows" ]; then
+              GOOS="$goos" GOARCH="$goarch" go build -trimpath -ldflags="-s -w" -o "$stage_dir/settingo.exe" ./cmd/settingo
+              (cd "$stage_dir" && zip -q "../../dist/settingo_${goos}_${goarch}.zip" settingo.exe LICENSE README.md)
+            else
+              GOOS="$goos" GOARCH="$goarch" go build -trimpath -ldflags="-s -w" -o "$stage_dir/settingo" ./cmd/settingo
+              chmod 0755 "$stage_dir/settingo"
+              tar -C "$stage_dir" -czf "dist/settingo_${goos}_${goarch}.tar.gz" settingo LICENSE README.md
+            fi
+          done
+          rm -rf build_stage
+          (cd dist && sha256sum settingo_* > SHA256SUMS)
+          ls -lh dist/
+
+      - name: Upload built CLI release archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: settingo-cli-binaries
+          path: dist/
+          retention-days: 1
+
+  publish-release:
+    name: Attach Binaries & Warm Go Proxy
+    needs: [build-cli]
+    if: github.event_name == 'release' && !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download built CLI release archives
+        uses: actions/download-artifact@v4
+        with:
+          name: settingo-cli-binaries
+          path: dist/
+
+      - name: Attach CLI archives and checksums to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Refusing unexpected release tag format: $TAG" >&2
+            exit 1
+          fi
+          gh release upload "$TAG" dist/* --clobber
+
+      - name: Warm Go Module Proxy & pkg.go.dev index
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          curl -fsSL "https://proxy.golang.org/github.com/!attumm/settingo/@v/${TAG}.info" || true
+          curl -fsSL -X POST "https://pkg.go.dev/fetch/github.com/Attumm/settingo@${TAG}" || true
