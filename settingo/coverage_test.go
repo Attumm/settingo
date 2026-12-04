@@ -193,34 +193,61 @@ func TestFullBranchCoverage(t *testing.T) {
 		t.Fatalf("unexpected bool/slice options error: %v", err)
 	}
 
-	// 5. ParseTo / ParseToE / LoadStruct / UpdateStructE edge cases
+	// 5. ParseTo / ParseToE / LoadStruct / LoadStructE / UpdateStructE edge cases
+	type UnsupportedStruct struct {
+		IntSlice  []int          `settingo:"unsupported slice"`
+		IntKeyMap map[int]string `settingo:"unsupported map key"`
+		IntValMap map[string]int `settingo:"unsupported map val"`
+	}
 	type EdgeStruct struct {
 		unexported string
-		IntSlice   []int               `settingo:"unsupported slice"`
-		IntKeyMap  map[int]string      `settingo:"unsupported map key"`
+		Ignored    int                 `settingo:"-"`
 		CustomMap  map[string][]string `settingo:"custom map; item_sep=&; key_sep==; sep=."`
 		FlatDict   map[string]string   `settingo:"flat dict"`
 		EncField   string              `settingo:"enc; encrypted"`
 	}
 
 	var nilPtr *EdgeStruct
+	sBadLoad := NewSettings()
+	sBadLoad.Args = []string{"app"}
+	sBadLoad.LookupEnv = func(string) (string, bool) { return "", false }
+	sBadLoad.LoadStruct(nil)
+	sBadLoad.LoadStruct(nilPtr)
+	sBadLoad.LoadStruct(123)
+	sBadLoad.LoadStruct(UnsupportedStruct{})
+	if err := sBadLoad.LoadStructE(&struct{ Bad chan int }{}); err == nil {
+		t.Fatal("expected anonymous struct unsupported field error")
+	}
+	if err := sBadLoad.ParseE(); err == nil {
+		t.Fatal("expected ParseE to fail when void LoadStruct recorded structErrs")
+	}
+
+	Reset()
+	if err := LoadStructE(&EdgeStruct{EncField: "ok"}); err != nil {
+		t.Fatalf("expected global LoadStructE to succeed, got %v", err)
+	}
+	Reset()
+
 	sStruct := NewSettings()
-	sStruct.LoadStruct(nilPtr)
-	sStruct.LoadStruct(123) // non-struct
 	sStruct.LoadStruct(EdgeStruct{
 		unexported: "skip",
-		IntSlice:   []int{1},
-		IntKeyMap:  map[int]string{1: "a"},
+		Ignored:    7,
 		CustomMap:  map[string][]string{"k": {"v"}},
 		FlatDict:   map[string]string{"d": "1"},
 		EncField:   "dev_fallback",
 	})
-	if err := sStruct.UpdateStructE("not_a_ptr"); err != nil {
-		t.Fatalf("expected nil on non-ptr UpdateStructE, got %v", err)
+	if err := sStruct.UpdateStructE(nil); err == nil {
+		t.Fatal("expected error on nil UpdateStructE")
+	}
+	if err := sStruct.UpdateStructE("not_a_ptr"); err == nil {
+		t.Fatal("expected error on non-ptr UpdateStructE")
 	}
 	notStruct := 42
-	if err := sStruct.UpdateStructE(&notStruct); err != nil {
-		t.Fatalf("expected nil on ptr-to-non-struct UpdateStructE, got %v", err)
+	if err := sStruct.UpdateStructE(&notStruct); err == nil {
+		t.Fatal("expected error on ptr-to-non-struct UpdateStructE")
+	}
+	if err := sStruct.UpdateStructE(&UnsupportedStruct{}); err == nil {
+		t.Fatal("expected error on unsupported fields in UpdateStructE")
 	}
 
 	target := &EdgeStruct{}
@@ -228,13 +255,18 @@ func TestFullBranchCoverage(t *testing.T) {
 		t.Fatalf("UpdateStructE failed: %v", err)
 	}
 
-	// UpdateStructE error when encrypted field has corrupt ciphertext
+	// UpdateStructE error when encrypted field has corrupt ciphertext + cloneEncryptedMap non-nil pair
 	sStruct.encrypted["encfield"] = &encryptedPair{key: []byte(key32), ciphertext: "badhex"}
+	_ = sStruct.cloneForParse()
 	if err := sStruct.UpdateStructE(target); err == nil {
 		t.Fatal("expected UpdateStructE error on corrupt encrypted field")
 	}
 
-	// ParseToE already-parsed guard & ParseToE error return & ParseTo --help / error exit
+	// cloneFieldMetaMap nil input & unregistered GetMap nil clone check
+	_ = cloneFieldMetaMap(nil)
+	_ = sStruct.GetMap("unregistered")
+
+	// ParseToE already-parsed guard & ParseTo --help / error exit
 	sParsed := NewSettings()
 	sParsed.Args = []string{"app"}
 	sParsed.LookupEnv = func(string) (string, bool) { return "", false }

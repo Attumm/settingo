@@ -781,3 +781,253 @@ func TestEnvParseErrors_DurationSupport_EncryptedFallback_And_EmptySlice(t *test
 		}
 	})
 }
+
+func TestPrecheck_TransactionalParse_NamedMaps_And_DefensiveCopies(t *testing.T) {
+	// Finding 1: Invalid defaults in SetParsedInt / SetParsedFloat / SetParsedDuration + *E variants
+	t.Run("finding1_invalid_defaults_rejected_by_precheck_and_E_methods", func(t *testing.T) {
+		Reset()
+		t.Cleanup(Reset)
+
+		if err := SetParsedIntE("BAD_I", "not_int", "bad int", func(n int) int { return n }); err == nil {
+			t.Fatal("expected SetParsedIntE error")
+		}
+		if err := SetParsedFloatE("BAD_F", "not_float", "bad float", func(f float64) float64 { return f }); err == nil {
+			t.Fatal("expected SetParsedFloatE error")
+		}
+		if err := SetParsedDurationE("BAD_D", "not_dur", "bad dur", func(d time.Duration) time.Duration { return d }); err == nil {
+			t.Fatal("expected SetParsedDurationE error")
+		}
+
+		// Void SetParsed* records error caught by precheck even if CLI passes an override
+		s := NewSettings()
+		s.LookupEnv = func(string) (string, bool) { return "", false }
+		s.Args = []string{"app", "--port=9090"}
+		s.SetParsedInt("PORT", "invalid", "Server port", func(n int) int { return n })
+		s.SetParsedFloat("RATE", "bad_rate", "Rate", func(f float64) float64 { return f })
+		s.SetParsedDuration("WAIT", "bad_wait", "Wait", func(d time.Duration) time.Duration { return d })
+
+		err := s.ParseE()
+		if err == nil {
+			t.Fatal("expected precheck error on invalid defaults, got nil")
+		}
+		for _, sub := range []string{"invalid", "bad_rate", "bad_wait"} {
+			if !strings.Contains(err.Error(), sub) {
+				t.Errorf("expected error to contain %q, got %q", sub, err.Error())
+			}
+		}
+
+		// Re-registering with valid typed defaults clears prior invalid default errors
+		s.SetInt("PORT", 8080, "Server port")
+		if err := s.SetParsedFloatE("RATE", "0.5", "Rate", func(f float64) float64 { return f }); err != nil {
+			t.Fatalf("unexpected SetParsedFloatE error: %v", err)
+		}
+		if err := s.SetParsedDurationE("WAIT", "2s", "Wait", func(d time.Duration) time.Duration { return d }); err != nil {
+			t.Fatalf("unexpected SetParsedDurationE error: %v", err)
+		}
+		if err := s.ParseE(); err != nil {
+			t.Fatalf("expected ParseE to succeed after fixing defaults, got: %v", err)
+		}
+		if s.GetInt("PORT") != 9090 {
+			t.Errorf("PORT = %d, want 9090", s.GetInt("PORT"))
+		}
+	})
+
+	// Finding 2: Unsupported exported struct fields fail loudly in precheck (unless tagged settingo:"-")
+	t.Run("finding2_unsupported_struct_fields_rejected_and_dash_tag_ignored", func(t *testing.T) {
+		type DatabaseConfig struct {
+			DSN string
+		}
+		type BadConfig struct {
+			Port     int
+			Database DatabaseConfig
+			Retries  int64
+			Ignored  int64 `settingo:"-"`
+		}
+
+		s := NewSettings()
+		s.Args = []string{"app"}
+		s.LookupEnv = func(string) (string, bool) { return "", false }
+
+		err := s.ParseToE(&BadConfig{Port: 8080, Ignored: 99})
+		if err == nil {
+			t.Fatal("expected unsupported configuration field error, got nil")
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "BadConfig.Database") || !strings.Contains(msg, "BadConfig.Retries") {
+			t.Errorf("expected error naming BadConfig.Database and BadConfig.Retries, got: %q", msg)
+		}
+		if strings.Contains(msg, "Ignored") {
+			t.Errorf("settingo:\"-\" field should be skipped, got: %q", msg)
+		}
+
+		// Explicit settingo:"-" without unsupported fields succeeds cleanly and preserves Ignored
+		type WithIgnored struct {
+			Port    int   `settingo:"port"`
+			Ignored int64 `settingo:"-"`
+		}
+		sOk := NewSettings()
+		sOk.Args = []string{"app", "--port=7070"}
+		sOk.LookupEnv = func(string) (string, bool) { return "", false }
+		okCfg := &WithIgnored{Port: 80, Ignored: 12345}
+		if err := sOk.ParseToE(okCfg); err != nil {
+			t.Fatalf("ParseToE failed on settingo:\"-\" struct: %v", err)
+		}
+		if okCfg.Port != 7070 || okCfg.Ignored != 12345 {
+			t.Errorf("unexpected okCfg: %+v", okCfg)
+		}
+	})
+
+	// Finding 3: Named map & slice types work without reflection panic
+	t.Run("finding3_named_map_and_slice_types_do_not_panic", func(t *testing.T) {
+		type HeaderName string
+		type HeaderVal string
+		type CustomDict map[HeaderName]HeaderVal
+		type CustomMap map[HeaderName][]HeaderVal
+		type Host string
+
+		type NamedTypesConfig struct {
+			Labels  CustomDict `settingo:"custom dict"`
+			Headers CustomMap  `settingo:"custom map"`
+			Hosts   []Host     `settingo:"custom slice"`
+		}
+
+		s := NewSettings()
+		s.LookupEnv = func(k string) (string, bool) {
+			if k == "LABELS" {
+				return "env:prod;tier:edge", true
+			}
+			return "", false
+		}
+		s.Args = []string{
+			"app",
+			"--headers=Accept:json,xml;X-Role:admin",
+			"--hosts=a.local,b.local",
+		}
+
+		cfg := &NamedTypesConfig{
+			Labels:  CustomDict{"env": "dev"},
+			Headers: CustomMap{"Accept": {"*/*"}},
+			Hosts:   []Host{"localhost"},
+		}
+		if err := s.ParseToE(cfg); err != nil {
+			t.Fatalf("ParseToE failed on named map/slice types: %v", err)
+		}
+		if cfg.Labels["env"] != "prod" || cfg.Labels["tier"] != "edge" {
+			t.Errorf("unexpected Labels: %v", cfg.Labels)
+		}
+		if !reflect.DeepEqual(cfg.Headers["Accept"], []HeaderVal{"json", "xml"}) {
+			t.Errorf("unexpected Headers: %v", cfg.Headers)
+		}
+		if !reflect.DeepEqual(cfg.Hosts, []Host{"a.local", "b.local"}) {
+			t.Errorf("unexpected Hosts: %v", cfg.Hosts)
+		}
+	})
+
+	// Finding 4: Transactional ParseE & ParseToE leave Settings and target struct untouched on error
+	t.Run("finding4_transactional_rollback_and_clean_retry", func(t *testing.T) {
+		envMap := map[string]string{
+			"HOST": "mutated-env-host",
+			"PORT": "bad_int",
+		}
+		s := NewSettings()
+		s.LookupEnv = func(k string) (string, bool) {
+			v, ok := envMap[k]
+			return v, ok
+		}
+		s.Args = []string{"app", "--settingo-verbose"}
+		s.Set("HOST", "default-host", "host")
+		s.SetInt("PORT", 8080, "port")
+
+		if err := s.ParseE(); err == nil {
+			t.Fatal("expected ParseE failure on bad_int")
+		}
+		// Must NOT leave half-applied env mutation or Verbose=true or Parsed=true
+		if s.Parsed() || s.Verbose {
+			t.Errorf("expected Parsed=false and Verbose=false after failed ParseE, got Parsed=%v Verbose=%v", s.Parsed(), s.Verbose)
+		}
+		if got := s.Get("HOST"); got != "default-host" {
+			t.Errorf("HOST was mutated on failed ParseE: got %q, want default-host", got)
+		}
+
+		// Retry after fixing environment succeeds cleanly with zero stale envParseErrs
+		delete(envMap, "PORT")
+		s.Args = []string{"app"}
+		if err := s.ParseE(); err != nil {
+			t.Fatalf("retry ParseE failed: %v", err)
+		}
+		if got := s.Get("HOST"); got != "mutated-env-host" {
+			t.Errorf("HOST after successful retry = %q, want mutated-env-host", got)
+		}
+		if got := s.GetInt("PORT"); got != 8080 {
+			t.Errorf("PORT after successful retry = %d, want 8080", got)
+		}
+	})
+
+	// Finding 5: ParseToE rejects struct by value, nil, typed-nil, and pointer-to-non-struct
+	t.Run("finding5_parseto_rejects_non_pointer_and_nil_targets", func(t *testing.T) {
+		type SimpleCfg struct {
+			Host string `settingo:"host"`
+		}
+		var nilCfg *SimpleCfg
+		notAStruct := 42
+
+		for _, badTarget := range []interface{}{
+			SimpleCfg{Host: "by-value"},
+			nil,
+			nilCfg,
+			&notAStruct,
+		} {
+			s := NewSettings()
+			s.Args = []string{"app"}
+			s.LookupEnv = func(string) (string, bool) { return "", false }
+			if err := s.ParseToE(badTarget); err == nil {
+				t.Errorf("expected ParseToE(%T) to return error, got nil", badTarget)
+			}
+			if s.Parsed() {
+				t.Errorf("s.Parsed() must remain false when ParseToE(%T) rejects target", badTarget)
+			}
+		}
+	})
+
+	// Finding 6: Defensive copies on SetSlice/SetDict/SetMap and GetSlice/GetDict/GetMap
+	t.Run("finding6_defensive_cloning_prevents_external_mutation", func(t *testing.T) {
+		s := NewSettings()
+		s.Args = []string{"app"}
+		s.LookupEnv = func(string) (string, bool) { return "", false }
+
+		inSlice := []string{"h1", "h2"}
+		inDict := map[string]string{"k": "v"}
+		inMap := map[string][]string{"m": {"a", "b"}}
+
+		s.SetSlice("HOSTS", inSlice, "hosts", ",")
+		s.SetDict("DICT", inDict, "dict")
+		s.SetMap("MAP", inMap, "map")
+
+		// Mutate caller's input collections BEFORE ParseE
+		inSlice[0] = "corrupted"
+		inDict["k"] = "corrupted"
+		inMap["m"][0] = "corrupted"
+
+		if err := s.ParseE(); err != nil {
+			t.Fatalf("ParseE failed: %v", err)
+		}
+
+		// Mutate returned collections AFTER ParseE
+		outSlice := s.GetSlice("HOSTS")
+		outSlice[0] = "hijacked"
+		outDict := s.GetDict("DICT")
+		outDict["k"] = "hijacked"
+		outMap := s.GetMap("MAP")
+		outMap["m"][0] = "hijacked"
+
+		if got := s.GetSlice("HOSTS"); !reflect.DeepEqual(got, []string{"h1", "h2"}) {
+			t.Errorf("GetSlice mutated internally: %v", got)
+		}
+		if got := s.GetDict("DICT"); !reflect.DeepEqual(got, map[string]string{"k": "v"}) {
+			t.Errorf("GetDict mutated internally: %v", got)
+		}
+		if got := s.GetMap("MAP"); !reflect.DeepEqual(got, map[string][]string{"m": {"a", "b"}}) {
+			t.Errorf("GetMap mutated internally: %v", got)
+		}
+	})
+}

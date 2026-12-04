@@ -8,7 +8,7 @@
 
 ## What `settingo` is
 
-_Settings should be simple, and with settingo it is._
+_Defaults → Environment → CLI. Simple, predictable, explicit._
 
 `settingo` resolves command-line flags, environment variables, and Go defaults in one call with **zero external dependencies**. Initialize a Go struct with real typed defaults (or register flags programmatically), add a single `settingo:"..."` struct tag for help text and validation rules, and call `settingo.ParseTo`:
 
@@ -312,8 +312,11 @@ func main() {
 | Flat `map[string]string` delimiters | `; item_sep=';'; key_sep=:` | `settingo.WithDictSeps(";", ":")` |
 | `map[string][]string` delimiters | `; item_sep=';'; key_sep=:; sep=,` | `settingo.WithMapSeps(";", ":", ",")` |
 | Print resolved startup settings | `--settingo-verbose` CLI flag | `settingo.Verbose()` passed to `Parse*` |
+| Ignore exported struct field | `settingo:"-"` | — |
 
 ### Validation Semantics
+
+- **Upfront Precheck & Transactional Commit**: Before parsing begins, `ParseE` and `ParseToE` validate that `to` is a non-nil struct pointer, reject any unsupported exported struct field types (unless skipped via `settingo:"-"`), and verify `SetParsed*` default strings. Resolution runs on a staged snapshot and commits only when all checks succeed — if any error occurs, `Settings` and your target struct remain untouched, and `GetSlice`, `GetDict`, and `GetMap` return defensive copies.
 
 - **`Should()` / `; should`**: Fails unless the setting is explicitly provided via CLI or environment variable, even when a non-empty default is registered.
 - **`ShouldIf(flags...)` / `; should_if=A,B`**: Requires the target setting to be explicitly provided via CLI or environment whenever **all** prerequisite `flags` are explicitly set via CLI or environment (supports multi-flag and transitive chains).
@@ -339,11 +342,11 @@ starting billing-service with vars:
 Register custom transformation or clamping functions for inputs that need cleanup:
 
 - `SetParsed(flagName, defaultStr, message, func(string) string, opts...)`
-- `SetParsedInt(flagName, defaultStr, message, func(int) int, opts...)`
-- `SetParsedFloat(flagName, defaultStr, message, func(float64) float64, opts...)`
-- `SetParsedDuration(flagName, defaultStr, message, func(time.Duration) time.Duration, opts...)`
+- `SetParsedInt` / `SetParsedIntE(flagName, defaultStr, message, func(int) int, opts...)`
+- `SetParsedFloat` / `SetParsedFloatE(flagName, defaultStr, message, func(float64) float64, opts...)`
+- `SetParsedDuration` / `SetParsedDurationE(flagName, defaultStr, message, func(time.Duration) time.Duration, opts...)`
 
-Custom parser functions execute **only** when a value is supplied via environment variable or CLI flag; untouched defaults remain unchanged.
+Custom parser functions execute **only** when a value is supplied via environment variable or CLI flag; untouched defaults remain unchanged. The `*E` variants return an immediate error if `defaultStr` is malformed (and even with the void variants, a malformed default fails upfront during `ParseE` precheck).
 
 ```go
 package main
