@@ -1,6 +1,8 @@
 // Package settingo resolves application configuration from command-line flags,
 // environment variables, and Go defaults using zero external dependencies.
 //
+// Defaults → Environment → CLI. Simple, predictable, explicit.
+//
 // # Overview
 //
 // Package settingo supports two interchangeable configuration styles:
