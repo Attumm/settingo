@@ -52,7 +52,7 @@ Most Go configuration setups pull you toward one of two extremes: writing repeti
 - **Zero external dependencies**: `go.mod` contains only the Go standard library. Adding `settingo` adds zero transitive modules to your binary or supply chain.
 - **All-at-once startup validation**: Missing required settings (`should`), unsatisfied conditional dependencies (`should_if`), disallowed enum choices (`options`), and malformed numeric/duration environment variables are collected in a single pass via `errors.Join` — operators fix every mistake in one deploy cycle instead of playing whack-a-mole.
 - **Safe startup observability**: Passing `--settingo-verbose` or `settingo.Verbose()` logs the exact resolved configuration at startup while omitting `password` and `encrypted` settings.
-- **Zero-dependency split-secret encryption**: `encrypted` settings split AES-256-GCM credentials across process environment variables (hex nonce + ciphertext) and CLI flags (32-byte key), so neither channel alone exposes a secret.
+- **No more plaintext passwords**: Instead of leaving plaintext passwords in `.env` files, scripts, or container configs — or standing up a heavy secret manager — `settingo` turns a password into **two pieces** (one in an environment variable, one as a CLI argument) that **only your application can combine at startup**.
 
 ---
 
@@ -455,42 +455,43 @@ func main() {
 
 ---
 
-## Split-Secret Encryption & `cmd/settingo` CLI
+## Eliminating Plaintext Passwords (Split-Secret Encryption)
 
-`settingo` includes zero-dependency AES-256-GCM split-secret encryption so compromising only environment variables (for example, a container inspect or `/proc/<pid>/environ` leak) or only process arguments (`ps aux`) cannot reveal your secret:
+### What it is
 
-- **Environment variable (`ENV`)**: Holds `<24-char hex 12-byte random nonce><hex ciphertext + 16-byte GCM tag>`.
-- **CLI flag (`--flag`)**: Holds the 32-byte ASCII key.
+`settingo` eliminates plaintext password fields from your configuration by turning any password into **two separate pieces**: one stored in an **environment variable**, and one passed as a **command-line argument**. Neither piece contains the plaintext password or can reveal it on its own.
 
-### 1. Generate Credentials with `cmd/settingo`
+### Why plaintext passwords are a liability
 
-`cmd/settingo` supports three `--settingo-mode` operations (`generate`, `encrypt`, `decrypt`) and optional flags `-settingo-key`, `-settingo-input`, and `-settingo-nonce` (24-char hex nonce override for deterministic vectors):
+In today's environment, single-source leaks happen constantly — leaked `.env` files, exposed CI/CD or container-inspect configs, `/proc/<pid>/environ` dumps, crash telemetry, `ps aux` process listings, and local config files read by external tools. Whenever a password sits in plaintext in one place, a single leak exposes the credential.
+
+Full secret managers (such as Vault or cloud KMS) solve this, but they add operational complexity that teams often postpone or skip on smaller services — leaving plaintext passwords behind. `settingo` gives you a practical, zero-infrastructure way to remove plaintext passwords in under a minute so you can stay focused on your application.
+
+### How `settingo` solves it
+
+1. **Generate the two parts** for your password using the `settingo` CLI (the prompt hides your typing):
 
 ```bash
-# Interactive prompt (disables terminal echo, generates a random 32-byte key + random 12-byte nonce)
 go run github.com/Attumm/settingo/cmd/settingo@latest --settingo-mode generate
 # Password:
 #
 # cli: wNn30Cp3tJPNVvm4OsNYUr42BjY0pRSm
 # env: 8f4e2b91c0d3a74561e2f809b3c4d5e6a1b2c3d4e5f6...
-
-# Non-interactive encrypt with an existing 32-byte key
-go run github.com/Attumm/settingo/cmd/settingo@latest \
-  --settingo-mode encrypt \
-  -settingo-key wNn30Cp3tJPNVvm4OsNYUr42BjY0pRSm \
-  -settingo-input "my-production-secret"
-
-# Verify decryption
-go run github.com/Attumm/settingo/cmd/settingo@latest \
-  --settingo-mode decrypt \
-  -settingo-key wNn30Cp3tJPNVvm4OsNYUr42BjY0pRSm \
-  -settingo-input <hex-payload>
 ```
 
-### 2. Local-Dev Fallback vs Production Enforcement (`; should`)
+2. **Place each part in its own channel** when deploying your service:
 
-- **Local development convenience**: If an `encrypted` field has a **non-empty default** and **no** `should` directive, running locally with neither CLI key nor environment ciphertext falls back cleanly to the default value. Supplying only one half (CLI without env, or env without CLI) always fails validation.
-- **Production enforcement**: Add `; should` (or `settingo.Should()`) or leave the default `""` to require both the environment ciphertext and CLI key at startup.
+```bash
+# Part 1 goes into the environment:
+export DBPASS=8f4e2b91c0d3a74561e2f809b3c4d5e6a1b2c3d4e5f6...
+
+# Part 2 is passed as a CLI argument at startup:
+./myapp --dbpass wNn30Cp3tJPNVvm4OsNYUr42BjY0pRSm
+```
+
+3. **Combine at startup in one line of Go**: Only your running binary at startup receives both the environment variable (`DBPASS`) and the CLI flag (`--dbpass`), verifies and decrypts them with AES-256-GCM, and keeps the secret out of `--settingo-verbose` startup logs.
+
+#### Struct-Based Usage (`; encrypted`)
 
 ```go
 package main
@@ -501,44 +502,21 @@ import (
 	"github.com/Attumm/settingo/settingo"
 )
 
-type SecretConfig struct {
+type Config struct {
+	// In production, "; should" requires both the DBPASS env var and --dbpass CLI flag.
+	// Omit "; should" with a non-empty default (e.g. DBPass: "dev-local") if you want a
+	// fallback when running locally without env/CLI flags.
 	DBPass string `settingo:"Database password; encrypted; should"`
 }
 
 func main() {
-	key, err := settingo.GenerateKey(32)
-	if err != nil {
-		panic(err)
-	}
-	payloadHex, err := settingo.Encrypt([]byte(key), "prod-db-password")
-	if err != nil {
-		panic(err)
-	}
-
-	s := settingo.NewSettings()
-	s.LookupEnv = func(k string) (string, bool) {
-		if k == "DBPASS" {
-			return payloadHex, true
-		}
-		return "", false
-	}
-	s.Args = []string{"billing-api", "--dbpass", key}
-
-	cfg := &SecretConfig{}
-	if err := s.ParseToE(cfg); err != nil {
-		panic(err)
-	}
-	fmt.Println("decrypted struct field matches:", cfg.DBPass == "prod-db-password")
+	cfg := &Config{}
+	settingo.ParseTo(cfg)
+	fmt.Println("database password loaded, length:", len(cfg.DBPass))
 }
 ```
 
-### 3. Programmatic Encryption & Crypto Helpers
-
-In addition to `SetEncrypted`, `GetEncrypted`, and `MustGetEncrypted`, `settingo` exports its underlying cryptographic primitives:
-
-- `GenerateKey(length int) (string, error)`: Generates a random alphanumeric key using `crypto/rand` (`length <= 0` defaults to `32`; minimum `5`), guaranteed to contain uppercase, lowercase, and at least three digits.
-- `Encrypt(key []byte, plaintext string) (string, error)` & `Decrypt(key []byte, payloadHex string) (string, error)`: Random 12-byte nonce prepended as 24 hex characters to the ciphertext+tag.
-- `EncryptWithNonce(key []byte, plaintext string, nonce []byte) (string, error)` & `DecryptWithNonce(key []byte, ciphertextHex string, nonce []byte) (string, error)`: Explicit 12-byte nonce helpers (interoperable with [`settipy`](https://github.com/Attumm/settipy)).
+#### Programmatic Usage (`SetEncrypted` / `GetEncrypted`)
 
 ```go
 package main
@@ -550,20 +528,14 @@ import (
 )
 
 func main() {
-	s := settingo.NewSettings()
-	s.Args = []string{"local-dev-app"}
-	s.LookupEnv = func(string) (string, bool) { return "", false }
+	settingo.SetEncrypted("DBPASS", "local_dev_fallback", "Database password")
+	settingo.Parse()
 
-	s.SetEncrypted("DBPASS", "local_dev_fallback", "Database secret")
-	if err := s.ParseE(); err != nil {
-		panic(err)
-	}
-
-	secret, err := s.GetEncrypted("DBPASS")
+	secret, err := settingo.GetEncrypted("DBPASS")
 	if err != nil {
 		panic(err)
 	}
-	fmt.Println("resolved secret:", secret, "must:", s.MustGetEncrypted("DBPASS"))
+	fmt.Println("database password loaded, length:", len(secret))
 }
 ```
 
